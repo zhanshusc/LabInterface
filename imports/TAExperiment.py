@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Literal, Sequence
 
 import numpy as np
+from .SpectralAxis import EV_JOULES, wavelength_to_ev
 
 
 DataType = Literal["TA", "Pump On", "Pump Off"]
@@ -335,11 +336,15 @@ class TAExperiment:
 
     def subtractTABackground(self, upperLimit: float) -> None:
         """Subtract each scan's mean signal at delays up to ``upperLimit``."""
+        if not np.isfinite(upperLimit) or not self.times.min() <= upperLimit <= self.times.max():
+            raise ValueError("Background cutoff must be finite and inside the measured delay range.")
         index = self._nearest(self.times, upperLimit)
         for scan in self.scans:
             background = np.nanmean(scan.TAMean[:index + 1], axis=0)
             scan.TAMean = scan.TAMean - background
         self.combine_scans()
+        if self.dispersionFitCoefficients.size:
+            self.dispersionCorrectData()
 
     def buildDispersionFit(self) -> None:
         if self.dispersionFitCoefficients.size == 0:
@@ -427,9 +432,9 @@ class TAExperiment:
         return result
 
     def pumpPhotonEnergy(self) -> float:
-        if self.pumpWavelength <= 0:
+        if not np.isfinite(self.pumpWavelength) or self.pumpWavelength <= 0:
             raise ValueError("Pump wavelength value not valid.")
-        return (6.636e-34 * 2.998e8) / (self.pumpWavelength * 1e-9)
+        return float(EV_JOULES * wavelength_to_ev(self.pumpWavelength))
 
     def numPumpPhotons(self) -> float:
         if self.pumpEnergy <= 0:

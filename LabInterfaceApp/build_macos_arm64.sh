@@ -38,6 +38,38 @@ if [[ "$binary_archs" != "arm64" ]]; then
     exit 1
 fi
 
+# Run the frozen executable, not just an import of the Python sources. This
+# exercises bundled Tk/Matplotlib/native dependencies and real button callbacks.
+export LABINTERFACE_SMOKE_BINARY="$app_binary"
+export LABINTERFACE_BUILD_DIAGNOSTICS="${LABINTERFACE_BUILD_DIAGNOSTICS:-$app_root/dist/diagnostics}"
+python - <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+
+folder = Path(os.environ["LABINTERFACE_BUILD_DIAGNOSTICS"]) / "frozen"
+folder.mkdir(parents=True, exist_ok=True)
+report = folder / "report.json"
+env = dict(os.environ, LABINTERFACE_LOG_DIR=str(folder / "logs"))
+result = subprocess.run(
+    [os.environ["LABINTERFACE_SMOKE_BINARY"], "--smoke-test", "--smoke-output", str(report)],
+    env=env, capture_output=True, text=True, timeout=90,
+)
+if result.stdout:
+    print(result.stdout)
+if result.stderr:
+    print(result.stderr)
+for log in (folder / "logs").glob("*.log"):
+    print(log.name + ":\n" + log.read_text(errors="replace"))
+if result.returncode or not report.is_file():
+    raise SystemExit("The frozen macOS application failed its runtime smoke test.")
+data = json.loads(report.read_text())
+print(json.dumps(data, indent=2))
+if not data["success"] or not data["frozen"] or data["backend"].lower() != "tkagg":
+    raise SystemExit("The frozen application did not complete the expected checks.")
+PY
+
 codesign --verify --deep --strict --verbose=2 "$app_bundle"
 rm -f "$archive"
 ditto -c -k --sequesterRsrc --keepParent "$app_bundle" "$archive"

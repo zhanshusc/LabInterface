@@ -1,0 +1,20 @@
+{
+  "python": "3.13.0",
+  "platform": "Windows-11-10.0.26300-SP0",
+  "architecture": "AMD64",
+  "frozen": false,
+  "backend": "TkAgg",
+  "checks": [
+    "Soliton background correction and all plot refreshes",
+    "Energy/wavelength/pixel switching, traces and map",
+    "Dispersion chooser and solvent fitting dialog open/close",
+    "Solvent background/chirp, cross-unit transfer and persistence",
+    "Cancelled import retains the active experiment",
+    "Burritos background correction preserves the chirp fit",
+    "Scipy optimizer (SDT reader required in frozen builds)"
+  ],
+  "success": true,
+  "tk": "8.6.14",
+  "tk_package": "8.6.14",
+  "sdt_reader_available": false
+}

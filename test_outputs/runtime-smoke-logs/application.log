@@ -1,0 +1,17 @@
+2026-10-20 01:59:37,614 INFO Startup: Python 3.13.0; Windows-11-10.0.26300-SP0; machine=AMD64; frozen=False
+2026-10-20 01:59:39,012 INFO Background correction complete: averaged 11 delays through -2 ps.
+2026-10-20 01:59:40,508 INFO Saved solvent dispersion fit applied to signal.
+2026-10-20 01:59:41,045 INFO Saved solvent dispersion fit applied to signal.
+2026-10-20 01:59:41,665 INFO Background correction complete.
+2026-10-20 02:03:57,448 INFO Startup: Python 3.13.0; Windows-11-10.0.26300-SP0; machine=AMD64; frozen=False
+2026-10-20 02:03:59,124 INFO Background correction complete: averaged 11 delays through -2 ps.
+2026-10-20 02:04:02,034 INFO Saved solvent dispersion fit applied to signal.
+2026-10-20 02:04:02,651 INFO Saved solvent dispersion fit applied to signal.
+2026-10-20 02:04:03,483 INFO Background correction complete.
+2026-10-20 02:07:30,004 INFO Startup: Python 3.13.0; Windows-11-10.0.26300-SP0; machine=AMD64; frozen=False
+2026-10-20 02:07:30,840 INFO Background correction: pipeline=soliton cutoff=-2.0
+2026-10-20 02:07:31,429 INFO Background correction complete: averaged 11 delays through -2 ps.
+2026-10-20 02:07:33,392 INFO Saved solvent dispersion fit applied to signal.
+2026-10-20 02:07:33,824 INFO Saved solvent dispersion fit applied to signal.
+2026-10-20 02:07:33,977 INFO Background correction: pipeline=original cutoff=-2.0
+2026-10-20 02:07:34,424 INFO Background correction complete.

@@ -3,19 +3,28 @@ from tkinter import ttk
 from tkinter import messagebox  
 from tkinter import filedialog
 from tkinter import simpledialog
+import matplotlib
+# The packaged app embeds Tk canvases. Do not let macOS select a second GUI
+# event loop (MacOSX/Qt) through pyplot or user matplotlib configuration.
+matplotlib.use("TkAgg")
 from matplotlib.figure import Figure
-import matplotlib.pyplot as plt
+from matplotlib import colormaps
 from matplotlib.colors import TwoSlopeNorm
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk
 import numpy as np
 import pandas as pd
 import threading
 from pathlib import Path
 import os
+import logging
+import sys
 from datetime import datetime
 
 from imports.TAExperiment import TAExperiment
 from imports.SolitonTAExperimentSelfContained import SolitonTAExperimentSelfContained
+from imports.SolventReference import SolventReferenceMixin
+from imports.SpectralAxis import convert_spectral_axis, ev_to_wavelength, wavelength_to_ev
+from imports.RuntimeSupport import FigureCanvasTkAgg, configure_diagnostics, make_dialog_modal
 
 try:
     from scipy.optimize import least_squares
@@ -82,9 +91,9 @@ except ImportError:
 # 3. TCSPC functionality reconstruction via python
 # 4. MATLAB processing translated into Python
 
-# Use RdBu as color map for matplotlib 
+# Use reversed RdBu: negative signals blue, positive signals red.
 # Plotly 
-class PsTAAnalysisApp(tk.Tk):
+class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
     """
     A Python tkinter application replicating the psTA Analysis Suite
     """ 
@@ -161,6 +170,7 @@ class PsTAAnalysisApp(tk.Tk):
 
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
         self.map_colorbar = None
+        self._initialize_solvent_reference()
 
     def _maximize_main_window(self):
         """Open the lab interface maximized while retaining normal window controls."""
@@ -652,35 +662,32 @@ class PsTAAnalysisApp(tk.Tk):
         self._update_right_panel_for_active_tab()
 
     def _on_middle_tab_changed(self, event=None):
+        if getattr(self, "_closing", False):
+            return
         if hasattr(self, "right_dynamic_frame"):
             self._update_right_panel_for_active_tab()
 
-        self.after_idle(self._normalize_active_tab_layout)
+        pending = getattr(self, "_layout_after_id", None)
+        if pending is not None:
+            self.after_cancel(pending)
+        self._layout_after_id = self.after_idle(self._normalize_active_tab_layout)
 
     @staticmethod
     def _ev_to_nm(energy_ev):
         """Convert positive photon energies in eV to vacuum wavelength in nm."""
-        energy = np.asarray(energy_ev, dtype=float)
-        result = np.full(energy.shape, np.nan, dtype=float)
-        valid = np.isfinite(energy) & (energy > 0)
-        result[valid] = 1239.8419843320026 / energy[valid]
-        return result
+        return ev_to_wavelength(energy_ev)
 
     @staticmethod
     def _nm_to_ev(wavelength_nm):
         """Convert positive vacuum wavelengths in nm to photon energy in eV."""
-        wavelength = np.asarray(wavelength_nm, dtype=float)
-        result = np.full(wavelength.shape, np.nan, dtype=float)
-        valid = np.isfinite(wavelength) & (wavelength > 0)
-        result[valid] = 1239.8419843320026 / wavelength[valid]
-        return result
+        return wavelength_to_ev(wavelength_nm)
 
     def _wavelengths_to_current_spectral_axis(self, wavelengths_nm):
         """Convert overlay wavelengths to the spectral units currently displayed."""
         wavelengths = np.asarray(wavelengths_nm, dtype=float)
         _, _, kind = self._spectral_axis_metadata()
         if kind == "wavelength":
-            return wavelengths.copy()
+            return convert_spectral_axis(wavelengths, "wavelength", "wavelength")
         if kind == "energy":
             return self._nm_to_ev(wavelengths)
 
@@ -691,6 +698,12 @@ class PsTAAnalysisApp(tk.Tk):
             return np.full(wavelengths.shape, np.nan)
         physical_values = wavelengths if native_kind == "wavelength" else self._nm_to_ev(wavelengths)
         order = np.argsort(native)
+        # Reciprocal roundoff at an endpoint must not discard its detector
+        # channel. Allow only floating-point noise, never spectral extrapolation.
+        low, high = native[order[0]], native[order[-1]]
+        tolerance = 8 * np.finfo(float).eps * max(abs(low), abs(high), 1.)
+        near_axis = (physical_values >= low - tolerance) & (physical_values <= high + tolerance)
+        physical_values = np.where(near_axis, np.clip(physical_values, low, high), physical_values)
         return np.interp(
             physical_values,
             native[order],
@@ -722,7 +735,7 @@ class PsTAAnalysisApp(tk.Tk):
             display_axis = pixels
         elif requested_mode == "Energy (eV)":
             if native_kind == "energy":
-                display_axis = native_axis.copy()
+                display_axis = convert_spectral_axis(native_axis, "energy", "energy")
             elif native_kind == "wavelength":
                 display_axis = self._nm_to_ev(native_axis)
             else:
@@ -731,7 +744,7 @@ class PsTAAnalysisApp(tk.Tk):
                 )
         elif requested_mode == "Wavelength (nm)":
             if native_kind == "wavelength":
-                display_axis = native_axis.copy()
+                display_axis = convert_spectral_axis(native_axis, "wavelength", "wavelength")
             elif native_kind == "energy":
                 display_axis = self._ev_to_nm(native_axis)
             else:
@@ -817,7 +830,9 @@ class PsTAAnalysisApp(tk.Tk):
             self._update_right_panel_for_active_tab()
 
     def _normalize_active_tab_layout(self):
-        self.update_idletasks()
+        self._layout_after_id = None
+        if getattr(self, "_closing", False):
+            return
 
         active_tab = self._active_middle_tab_text()
         canvas_groups = {
@@ -1179,8 +1194,9 @@ class PsTAAnalysisApp(tk.Tk):
         is_decay = curve_type == "decay"
         title = "Select TCSPC lifetime decay SDT file" if is_decay else "Select TCSPC IRF SDT file"
         path = filedialog.askopenfilename(
+            parent=self,
             title=title,
-            filetypes=[("SDT files", "*.sdt"), ("All files", "*.*")],
+            filetypes=[("SDT files", "*.sdt"), ("All files", "*")],
         )
         if not path:
             return
@@ -1381,9 +1397,10 @@ class PsTAAnalysisApp(tk.Tk):
             report_path = None
             if self.tcspc_report_var.get():
                 report_path = filedialog.asksaveasfilename(
+                    parent=self,
                     title="Save TCSPC fit report",
                     defaultextension=".dat",
-                    filetypes=[("DAT files", "*.dat"), ("All files", "*.*")],
+                    filetypes=[("DAT files", "*.dat"), ("All files", "*")],
                     initialfile=(
                         Path(self.tcspc_decay_path).stem
                         + f"_{n_exp}exp_fit.dat"
@@ -2007,6 +2024,10 @@ class PsTAAnalysisApp(tk.Tk):
                 )
                 return None
 
+            if not np.all(np.isfinite([min_value, max_value])):
+                messagebox.showerror("Input Error", f"{label} limits must be finite.", parent=self)
+                return None
+
             if min_value > max_value:
                 min_value, max_value = max_value, min_value
                 spec["min"].set(f"{min_value:.4g}")
@@ -2197,8 +2218,9 @@ class PsTAAnalysisApp(tk.Tk):
         # self.after(2000, lambda: self.status_label.config(text="Status: Ready."))
     def load_data(self):
         file_path = filedialog.askopenfilename(
+            parent=self,
             title="Select psTA Data File",
-            filetypes=[("All Files", "*.*")]
+            filetypes=[("All Files", "*")]
         )
 
         if not file_path:
@@ -2237,38 +2259,22 @@ class PsTAAnalysisApp(tk.Tk):
 
 
     def _run_original_python_pipeline(self, data_file):
-        self.pipeline_type = "original"
         dat = TAExperiment(data_file)
+
+        arr = np.asarray(dat.TAMean, dtype=float)
+        if (arr.shape != (dat.times.size, dat.wavelengths.size)
+                or dat.times.size < 2 or dat.wavelengths.size < 2
+                or not np.all(np.isfinite(dat.times)) or not np.any(np.isfinite(arr))
+                or np.unique(dat.wavelengths[np.isfinite(dat.wavelengths) & (dat.wavelengths > 0)]).size < 2):
+            raise ValueError("The acquisition needs a valid TA matrix, delays and calibrated spectral channels.")
+        self.pipeline_type = "original"
 
         # Keep untouched + working copies
         self.raw_dat = dat
         self.proc_dat = dat
-        arr = np.asarray(dat.TAMean, dtype=float)
-        times = np.asarray(dat.times, dtype=float).flatten()
-        wavelengths = np.asarray(dat.wavelengths, dtype=float).flatten()
-
         self.raw_data = arr.copy()
-        self.proc_data = arr.copy()
-
-        self.data = self.proc_data
-        self.times = times
-        self.native_spectral_axis = wavelengths.copy()
-        self.native_spectral_kind = "wavelength"
-        self.pixel_axis = np.arange(1, wavelengths.size + 1, dtype=float)
-        self.wavelength = wavelengths.copy()
-        self._updating_graph_axis_controls = True
-        self.spectral_axis_mode_var.set("Wavelength (nm)")
-        self._updating_graph_axis_controls = False
-        self._last_spectral_axis_mode = "Wavelength (nm)"
-        self._update_spectral_control_labels()
-        self._set_default_spectral_inputs()
-
-        self.map_vmin_var.set(f"{arr.min():.4g}")
-        self.map_vmax_var.set(f"{arr.max():.4g}")
-
-        if hasattr(self, "right_dynamic_frame"):
-            self._update_right_panel_for_active_tab()
-
+        self._reset_spectral_mode_on_pull = True
+        self._pull_current_dat_arrays()
         self.update_2d_map()
 
     def _infer_energy_axis_from_txt(self, data_file, calibration_coefficients=None):
@@ -2280,16 +2286,11 @@ class PsTAAnalysisApp(tk.Tk):
         Otherwise retain pixel/channel numbers rather than inventing an energy
         scale that could be scientifically misleading.
         """
-        # Read only the first scan file to determine shape
-        df = pd.read_csv(
-            data_file,
-            sep=None,          # auto-detect delimiter
-            engine="python",
-            header=None
-        )
+        # Use the processing model's parser so CSV and whitespace channel counts agree.
+        matrix = SolitonTAExperimentSelfContained._read_matrix(Path(data_file))
 
         # The Soliton text format uses the first column for time and the rest for data.
-        n_pixels = df.shape[1] - 1
+        n_pixels = matrix.shape[1] - 1
         if n_pixels <= 0:
             raise ValueError(f"Could not infer a valid energy axis from {data_file}")
 
@@ -2297,8 +2298,11 @@ class PsTAAnalysisApp(tk.Tk):
         if calibration_coefficients is None:
             return pixels
 
+        if len(calibration_coefficients) != 3 or not np.all(np.isfinite(calibration_coefficients)):
+            raise ValueError("Calibration requires three finite values: A, E, T0.")
         A, E, T0 = calibration_coefficients
-        energy_squared = E ** 2 - A / (pixels + T0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            energy_squared = E ** 2 - A / (pixels + T0)
         # Match the masked calibration workflow used by the Soliton MATLAB
         # example: invalid/non-positive channels are set to zero, then removed
         # from plotted and user-selectable data after processing.
@@ -2407,7 +2411,6 @@ class PsTAAnalysisApp(tk.Tk):
     
 
     def _run_new_txt_pipeline(self, data_file):
-        self.pipeline_type = "soliton"
         options = self._get_soliton_import_options(data_file)
         if options is None:
             raise ValueError("Soliton import was cancelled.")
@@ -2421,12 +2424,9 @@ class PsTAAnalysisApp(tk.Tk):
             folder_path, file_name, options["n_scans"]
         )
 
-        self.raw_dat = dat
-        self.proc_dat = dat
         energy_axis_np = self._infer_energy_axis_from_txt(
             data_file, options["calibration"]
         )
-        self.soliton_has_energy_calibration = options["calibration"] is not None
 
         is_mirrored = options["is_mirrored"]
         upper_bound = options["background_upper_bound"]
@@ -2437,7 +2437,9 @@ class PsTAAnalysisApp(tk.Tk):
             options["chirp_coefficients"],
         )
 
-        self.proc_dat = dat
+        self.pipeline_type = "soliton"
+        self.raw_dat = self.proc_dat = dat
+        self.soliton_has_energy_calibration = options["calibration"] is not None
 
         self._reset_spectral_mode_on_pull = True
         self._pull_current_dat_arrays()
@@ -2501,8 +2503,11 @@ class PsTAAnalysisApp(tk.Tk):
         if reset_mode:
             self._set_default_spectral_inputs()
 
-        self.map_vmin_var.set(f"{np.nanmin(arr):.4g}")
-        self.map_vmax_var.set(f"{np.nanmax(arr):.4g}")
+        # A correction changes the signal, not the user's display settings.
+        # Initialize limits only when importing a new experiment.
+        if reset_mode:
+            self.map_vmin_var.set(f"{np.nanmin(arr):.4g}")
+            self.map_vmax_var.set(f"{np.nanmax(arr):.4g}")
 
         if hasattr(self, "right_dynamic_frame"):
             self._update_right_panel_for_active_tab()
@@ -2512,7 +2517,7 @@ class PsTAAnalysisApp(tk.Tk):
         Returns None and shows an error dialog on bad input."""
         try:
             vals = [float(v.strip()) for v in text.split(",") if v.strip()]
-            if not vals:
+            if not vals or not np.all(np.isfinite(vals)):
                 raise ValueError("empty")
             return sorted(vals)
         except ValueError:
@@ -2771,8 +2776,9 @@ class PsTAAnalysisApp(tk.Tk):
         label = overlay["label"]
 
         file_path = filedialog.askopenfilename(
+            parent=self,
             title=f"Select {label} CSV",
-            filetypes=[("CSV Files", "*.csv"), ("All Files", "*.*")]
+            filetypes=[("CSV Files", "*.csv"), ("All Files", "*")]
         )
         if not file_path:
             return
@@ -2986,7 +2992,7 @@ class PsTAAnalysisApp(tk.Tk):
         self.ax_time.grid(True)
         self.ax_time.axhline(0, color='gray', lw=0.8, ls='--')
 
-        cmap = plt.get_cmap("plasma")
+        cmap = colormaps["plasma"]
         colors = [cmap(i / max(len(targets) - 1, 1)) for i in range(len(targets))]
 
         for t_req, color in zip(targets, colors):
@@ -3042,7 +3048,7 @@ class PsTAAnalysisApp(tk.Tk):
 
         try:
             avg_range = float(self.wl_avg_range_var.get().strip())
-            if avg_range < 0:
+            if not np.isfinite(avg_range) or avg_range < 0:
                 raise ValueError
         except ValueError:
             messagebox.showerror(
@@ -3058,7 +3064,7 @@ class PsTAAnalysisApp(tk.Tk):
         self.ax_wl.grid(True)
         self.ax_wl.axhline(0, color='gray', lw=0.8, ls='--')
 
-        cmap = plt.get_cmap("viridis")
+        cmap = colormaps["viridis"]
         colors = [cmap(i / max(len(targets) - 1, 1)) for i in range(len(targets))]
 
         for wl_req, color in zip(targets, colors):
@@ -3123,7 +3129,7 @@ class PsTAAnalysisApp(tk.Tk):
         """Parse a comma-separated pair of floats into (low, high)."""
         try:
             vals = [float(v.strip()) for v in text.split(",") if v.strip()]
-            if len(vals) != 2:
+            if len(vals) != 2 or not np.all(np.isfinite(vals)) or vals[0] == vals[1]:
                 raise ValueError("Expected exactly two numbers.")
             low, high = vals
             if low > high:
@@ -3210,6 +3216,13 @@ class PsTAAnalysisApp(tk.Tk):
             self.map_vmax_var.set(f"{self.data.max():.4g}")
             self.update_2d_map()
 
+    @staticmethod
+    def _ta_map_color_norm(vmin, vmax):
+        """Keep the original zero-centered color mapping in every TA map."""
+        norm_vmin = vmin if vmin < 0 else -max(abs(vmax), 1e-12)
+        norm_vmax = vmax if vmax > 0 else max(abs(vmin), 1e-12)
+        return TwoSlopeNorm(vmin=norm_vmin, vcenter=0.0, vmax=norm_vmax)
+
     def update_2d_map(self):
         if self.data is None or self.times is None or self.wavelength is None:
             return
@@ -3238,10 +3251,6 @@ class PsTAAnalysisApp(tk.Tk):
         plotted_spectral = plotted_spectral[spectral_order]
         plotted_data = plotted_data[np.ix_(time_order, spectral_order)]
 
-        self.map_fig.clear()
-        
-        # Re-add the main axis
-        self.map_ax = self.map_fig.add_subplot(111)
         # Parse vmin/vmax from entry fields; fall back to data range if invalid
         try:
             vmin = float(self.map_vmin_var.get())
@@ -3263,11 +3272,13 @@ class PsTAAnalysisApp(tk.Tk):
             vmin -= color_padding
             vmax += color_padding
 
-        # Keep zero at the neutral midpoint of Matplotlib's RdBu map, even
+        # Keep zero at the neutral midpoint of Matplotlib's RdBu_r map, even
         # when the user selects a one-sided clamp range.
-        norm_vmin = vmin if vmin < 0 else -max(abs(vmax), 1e-12)
-        norm_vmax = vmax if vmax > 0 else max(abs(vmin), 1e-12)
-        color_norm = TwoSlopeNorm(vmin=norm_vmin, vcenter=0.0, vmax=norm_vmax)
+        color_norm = self._ta_map_color_norm(vmin, vmax)
+
+        # Keep the previous map intact if validation rejects the new settings.
+        self.map_fig.clear()
+        self.map_ax = self.map_fig.add_subplot(111)
 
         # Clamp the data so values outside [vmin, vmax] are pinned to the boundary
         display_data = np.clip(plotted_data, vmin, vmax)
@@ -3279,7 +3290,7 @@ class PsTAAnalysisApp(tk.Tk):
             plotted_times,
             display_data,
             shading="auto",
-            cmap="RdBu",
+            cmap="RdBu_r",
             norm=color_norm,
         )
 
@@ -3323,10 +3334,15 @@ class PsTAAnalysisApp(tk.Tk):
         self.status_label.config(
             text=f"Status: Running background correction (upper={upper_val})..."
         )
+        logging.getLogger("LabInterface").info(
+            "Background correction: pipeline=%s cutoff=%s", self.pipeline_type, upper_val)
         self.update_idletasks()
 
         try:
             dat = self._get_working_dat()
+            delay_axis = dat.timesSorted if self.pipeline_type == "soliton" else dat.times
+            if not np.isfinite(upper_val) or not np.min(delay_axis) <= upper_val <= np.max(delay_axis):
+                raise ValueError("Background cutoff must be finite and inside the measured delay range.")
             if self.pipeline_type == "soliton":
                 dat.backgroundSubtractSoliton_SC(float(upper_val))
                 detail = (
@@ -3340,22 +3356,29 @@ class PsTAAnalysisApp(tk.Tk):
             self._refresh_dat(detail)
 
         except Exception as e:
-            messagebox.showerror("Processing Error", str(e))
+            if not isinstance(e, ValueError):
+                logging.getLogger("LabInterface").exception("Background correction failed")
+            messagebox.showerror("Processing Error", str(e), parent=self)
             self.status_label.config(text=f"Status: Error during background correction. {e}")
 
     def dispersion_correction(self):
         """Show options for dispersion correction."""
-        if self.data is None:
-            return messagebox.showwarning("No Data", "Load data before running dispersion correction.")
+        signal_state = "normal" if self.data is not None else "disabled"
 
         # Small top-level chooser window
         chooser = tk.Toplevel(self)
         chooser.title("Dispersion Correction Options")
         chooser.transient(self)
-        chooser.grab_set()
-        chooser.geometry("450x200")
+        make_dialog_modal(chooser)
+        chooser.geometry("480x270")
 
         ttk.Label(chooser, text="Choose dispersion correction action:", padding=8).pack()
+
+        def add_solvent_button():
+            ttk.Button(
+                chooser, text="Solvent Reference Correction",
+                command=lambda: [chooser.destroy(), self._open_solvent_reference_page()],
+            ).pack(fill="x", padx=20, pady=4)
 
         if self.pipeline_type == "soliton":
             ttk.Label(
@@ -3366,26 +3389,32 @@ class PsTAAnalysisApp(tk.Tk):
             ttk.Button(
                 chooser,
                 text="Interactive Point-Selection Correction",
+                state=signal_state,
                 command=lambda: [chooser.destroy(), self._open_interactive_dispersion_dialog()],
             ).pack(fill="x", padx=20, pady=4)
             ttk.Button(
                 chooser,
                 text="Apply Soliton Chirp Correction",
+                state=signal_state,
                 command=lambda: [chooser.destroy(), self._open_soliton_chirp_dialog()],
             ).pack(fill="x", padx=20, pady=4)
+            add_solvent_button()
             chooser.bind("<Escape>", lambda e: chooser.destroy())
             return
 
         ttk.Button(
             chooser,
             text="Interactive Point-Selection Correction",
+            state=signal_state,
             command=lambda: [chooser.destroy(), self._open_interactive_dispersion_dialog()],
         ).pack(fill='x', padx=20, pady=4)
         ttk.Button(
             chooser,
             text="Apply External Coefficients",
+            state=signal_state,
             command=lambda: [chooser.destroy(), self._open_apply_external_dialog()],
         ).pack(fill="x", padx=20, pady=4)
+        add_solvent_button()
 
         chooser.bind("<Escape>", lambda e: chooser.destroy())
 
@@ -3416,7 +3445,7 @@ class PsTAAnalysisApp(tk.Tk):
         dlg = tk.Toplevel(self)
         dlg.title("Apply External Dispersion Coefficients")
         dlg.transient(self)
-        dlg.grab_set()
+        make_dialog_modal(dlg)
         dlg.resizable(False, False)
         dlg.geometry("600x220")
 
@@ -3471,17 +3500,22 @@ class PsTAAnalysisApp(tk.Tk):
         dlg.bind("<Return>", apply_coefficients)
         dlg.bind("<Escape>", lambda event: dlg.destroy())
 
-    def _open_interactive_dispersion_dialog(self):
+    def _open_interactive_dispersion_dialog(self, reference=None):
         """Pick time-zero points on the TA map, fit them, and correct dispersion."""
-        dat = self._get_working_dat()
-        is_soliton = self.pipeline_type == "soliton"
-        if not isinstance(dat, (TAExperiment, SolitonTAExperimentSelfContained)):
+        dat = self._get_working_dat() if reference is None else None
+        is_soliton = reference is None and self.pipeline_type == "soliton"
+        if reference is None and not isinstance(dat, (TAExperiment, SolitonTAExperimentSelfContained)):
             return messagebox.showerror(
                 "Dispersion Correction",
                 "Interactive dispersion correction requires a TA experiment.",
             )
 
-        if is_soliton:
+        if reference is not None:
+            valid = np.isfinite(reference.axis) & (reference.axis > 0)
+            pixels = reference.pixels[valid]
+            times = reference.times
+            ta_data = reference.baseline[:, valid]
+        elif is_soliton:
             # Fit the unshifted baseline-subtracted map. Retain original pixel
             # numbers even when invalid energy-calibration channels are hidden.
             pixels = np.arange(1, dat.energyAxis.size + 1, dtype=float)
@@ -3499,31 +3533,56 @@ class PsTAAnalysisApp(tk.Tk):
             )
 
         dlg = tk.Toplevel(self)
-        dlg.title("Interactive Dispersion Correction")
-        dlg.transient(self)
-        dlg.grab_set()
+        dlg.title("Fit Solvent Time Zero" if reference is not None else "Interactive Dispersion Correction")
+        dlg.transient(self.solvent_window if reference is not None else self)
+        make_dialog_modal(dlg)
         dlg.geometry("1050x800")
         dlg.minsize(850, 650)
+        dlg.grid_columnconfigure(0, weight=1)
+        dlg.grid_rowconfigure(3, weight=1)
 
         ttk.Label(
             dlg,
             text=(
                 "Left-click the time-zero feature across the spectrum. Right-click removes the nearest point. "
-                "Use the Matplotlib toolbar to zoom or pan, choose the polynomial order, then Fit and Apply."
+                "Use the Matplotlib toolbar to zoom or pan and choose the polynomial order. "
+                + ("Fit and Save retains the solvent chirp without changing the signal."
+                   if reference is not None else "Use Fit and Apply to correct the signal.")
             ),
             wraplength=1000,
             padding=8,
-        ).pack(anchor="w")
+        ).grid(row=0, column=0, sticky="ew")
 
         controls = ttk.Frame(dlg, padding=(8, 0))
-        controls.pack(fill="x")
+        controls.grid(row=1, column=0, sticky="ew")
         ttk.Label(controls, text="Polynomial order:").pack(side="left")
         order_var = tk.IntVar(value=2)
         ttk.Spinbox(controls, from_=1, to=4, width=4, textvariable=order_var).pack(
             side="left", padx=(5, 15)
         )
         status_var = tk.StringVar(value="Click at least three time-zero points for a quadratic fit.")
-        ttk.Label(controls, textvariable=status_var).pack(side="left", fill="x", expand=True)
+        ttk.Label(dlg, textvariable=status_var, wraplength=800, padding=(8, 4)).grid(
+            row=5, column=0, sticky="ew",
+        )
+
+        # Display the same spectral units as the main graphs, but fit in the
+        # original detector coordinates required by the processing model.
+        if reference is not None:
+            solvent_mode = self._solvent_active_view["mode"]
+            full_display_axis, _ = reference.display_axis(solvent_mode)
+            display_axis = full_display_axis[valid]
+            spectral_quantity, spectral_units = {
+                "Pixel": ("Pixel", "channel"), "Energy (eV)": ("Energy", "eV"),
+                "Wavelength (nm)": ("Wavelength", "nm"),
+            }[solvent_mode]
+        else:
+            display_axis = np.asarray(self.wavelength, dtype=float).reshape(-1)
+        if display_axis.shape != pixels.shape:
+            display_axis = pixels.copy()
+            spectral_quantity, spectral_units = "Pixel", "channel"
+        elif reference is None:
+            spectral_quantity, spectral_units, _ = self._spectral_axis_metadata()
+        display_order = np.argsort(display_axis)
 
         figure = Figure(figsize=(9.5, 6.2), dpi=100)
         axes = figure.add_subplot(111)
@@ -3532,45 +3591,95 @@ class PsTAAnalysisApp(tk.Tk):
         if not np.isfinite(color_limit) or color_limit == 0:
             color_limit = 1.0
         mesh = axes.pcolormesh(
-            pixels,
+            display_axis,
             times,
             ta_data,
             shading="auto",
             cmap="RdBu_r",
-            vmin=-color_limit,
-            vmax=color_limit,
+            norm=self._ta_map_color_norm(-color_limit, color_limit),
         )
         figure.colorbar(mesh, ax=axes, label="Transient Absorption / OD")
         axes.set(
-            title="Click the time-zero feature",
-            xlabel="Spectrometer pixel",
+            title="Select time zero — before the new chirp correction",
+            xlabel=f"{spectral_quantity} ({spectral_units})",
             ylabel="Time delay / ps",
         )
         selected_points, = axes.plot([], [], "o", color="yellow", markeredgecolor="black", label="Selected points")
-        fitted_curve, = axes.plot([], [], color="lime", linewidth=2, label="Polynomial fit")
+        fitted_curve, = axes.plot([], [], color="lime", linewidth=2.5, zorder=5, label="Polynomial fit")
         axes.legend(loc="best")
 
         canvas = FigureCanvasTkAgg(figure, master=dlg)
-        canvas.get_tk_widget().pack(fill="both", expand=True, padx=8, pady=(4, 0))
+        canvas.get_tk_widget().grid(row=3, column=0, sticky="nsew", padx=8, pady=(4, 0))
         toolbar_frame = ttk.Frame(dlg)
-        toolbar_frame.pack(fill="x", padx=8)
+        toolbar_frame.grid(row=4, column=0, sticky="ew", padx=8)
         NavigationToolbar2Tk(canvas, toolbar_frame, pack_toolbar=True).update()
 
-        point_x = []
-        point_y = []
+        range_frame = ttk.LabelFrame(dlg, text="Correction View Range", padding=6)
+        range_frame.grid(row=2, column=0, sticky="ew", padx=8, pady=4)
+        range_vars = {}
+        for column, (label, units, low, high) in enumerate((
+            (spectral_quantity, spectral_units, np.min(display_axis), np.max(display_axis)),
+            ("Time", "ps", np.min(times), np.max(times)),
+            ("Color", "ΔA", -color_limit, color_limit),
+        )):
+            range_frame.grid_columnconfigure(column, weight=1)
+            group = ttk.Frame(range_frame)
+            group.grid(row=0, column=column, sticky="ew", padx=4)
+            range_vars[label] = self._add_numeric_range_inputs(group, label, units, low, high)
+
+        def sync_view_fields():
+            for label, limits in ((spectral_quantity, sorted(axes.get_xlim())),
+                                  ("Time", sorted(axes.get_ylim())), ("Color", mesh.get_clim())):
+                for variable, value in zip(range_vars[label], limits):
+                    variable.set(f"{value:.8g}")
+
+        def apply_view():
+            try:
+                limits = {}
+                for label, variables in range_vars.items():
+                    low, high = (float(variable.get()) for variable in variables)
+                    if not np.all(np.isfinite([low, high])) or low >= high:
+                        raise ValueError(f"{label}: enter finite Min < Max.")
+                    limits[label] = (low, high)
+            except ValueError as exc:
+                status_var.set(f"Invalid view range: {exc}")
+                return
+            axes.set_xlim(*limits[spectral_quantity])
+            axes.set_ylim(*limits["Time"])
+            mesh.set_norm(self._ta_map_color_norm(*limits["Color"]))
+            sync_view_fields()
+            canvas.draw_idle()
+
+        def use_main_map_view():
+            source_axes = self.solvent_ax if reference is not None else self.map_ax
+            if not source_axes.collections:
+                status_var.set("Plot the main 2D map first to copy its view ranges.")
+                return
+            axes.set_xlim(*source_axes.get_xlim())
+            axes.set_ylim(*source_axes.get_ylim())
+            mesh.set_norm(self._ta_map_color_norm(*source_axes.collections[0].get_clim()))
+            sync_view_fields()
+            canvas.draw_idle()
+
+        point_x = reference.points[:, 0].tolist() if reference is not None else []
+        point_y = reference.points[:, 1].tolist() if reference is not None else []
+        if reference is not None and reference.coefficients.size:
+            order_var.set(reference.coefficients.size - 1)
         fit_coefficients = None
 
         def redraw_points():
-            selected_points.set_data(point_x, point_y)
+            selected_points.set_data(np.interp(point_x, pixels, display_axis), point_y)
             canvas.draw_idle()
 
         def clear_fit():
             nonlocal fit_coefficients
             fit_coefficients = None
             fitted_curve.set_data([], [])
+            canvas.draw_idle()
 
         def fit_points(show_errors=True):
             nonlocal fit_coefficients
+            clear_fit()
             try:
                 degree = int(order_var.get())
             except (TypeError, ValueError, tk.TclError):
@@ -3591,8 +3700,9 @@ class PsTAAnalysisApp(tk.Tk):
             if is_soliton:
                 # The Soliton processor always expects a4 through a0.
                 fit_coefficients = np.pad(fit_coefficients, (5 - fit_coefficients.size, 0))
-            fit_y = np.polyval(fit_coefficients, pixels)
-            fitted_curve.set_data(pixels, fit_y)
+            fit_pixels = np.linspace(pixels.min(), pixels.max(), 600)
+            fit_y = np.polyval(fit_coefficients, fit_pixels)
+            fitted_curve.set_data(np.interp(fit_pixels, pixels, display_axis), fit_y)
             coefficient_text = ", ".join(f"{value:.6g}" for value in fit_coefficients)
             status_var.set(f"Order {degree} fit: [{coefficient_text}]")
             canvas.draw_idle()
@@ -3605,22 +3715,28 @@ class PsTAAnalysisApp(tk.Tk):
             toolbar = getattr(canvas, "toolbar", None)
             if toolbar is not None and getattr(toolbar, "mode", ""):
                 return
+            if event.button not in (1, 3):
+                return
+            clicked_pixel = float(np.interp(
+                event.xdata, display_axis[display_order], pixels[display_order],
+            ))
             clear_fit()
             if event.button == 1:
-                point_x.append(float(event.xdata))
+                point_x.append(clicked_pixel)
                 point_y.append(float(event.ydata))
                 status_var.set(f"{len(point_x)} point(s) selected.")
             elif event.button == 3 and point_x:
                 x_scale = float(np.ptp(pixels)) or 1.0
                 y_scale = float(np.ptp(times)) or 1.0
                 distances = [
-                    ((x - event.xdata) / x_scale) ** 2 + ((y - event.ydata) / y_scale) ** 2
+                    ((x - clicked_pixel) / x_scale) ** 2 + ((y - event.ydata) / y_scale) ** 2
                     for x, y in zip(point_x, point_y)
                 ]
                 nearest = int(np.argmin(distances))
                 point_x.pop(nearest)
                 point_y.pop(nearest)
                 status_var.set(f"{len(point_x)} point(s) selected.")
+            fit_points(show_errors=False)
             redraw_points()
 
         def reset_points():
@@ -3635,10 +3751,13 @@ class PsTAAnalysisApp(tk.Tk):
             high = min(float(np.nanmax(times)), 2.0)
             if low < high:
                 axes.set_ylim(low, high)
+                sync_view_fields()
                 canvas.draw_idle()
 
         def show_full_range():
+            axes.set_xlim(float(np.min(display_axis)), float(np.max(display_axis)))
             axes.set_ylim(float(np.nanmin(times)), float(np.nanmax(times)))
+            sync_view_fields()
             canvas.draw_idle()
 
         def apply_fit():
@@ -3647,7 +3766,9 @@ class PsTAAnalysisApp(tk.Tk):
                 return
             self._update_status("Applying interactive dispersion correction...")
             try:
-                if is_soliton:
+                if reference is not None:
+                    self._save_solvent_fit(reference, fit_coefficients, np.column_stack((point_x, point_y)))
+                elif is_soliton:
                     dat.chirpCorrectionSoliton_SC(fit_coefficients)
                 else:
                     dat.correctDispersion(fit_coefficients)
@@ -3656,19 +3777,34 @@ class PsTAAnalysisApp(tk.Tk):
                 self._update_status("Error during dispersion correction.")
                 return
             dlg.destroy()
-            self._refresh_dat("Interactive dispersion correction applied.")
+            if reference is None:
+                self._refresh_dat("Interactive dispersion correction applied.")
 
         canvas.mpl_connect("button_press_event", on_map_click)
+        order_var.trace_add("write", lambda *_: (fit_points(show_errors=False), redraw_points()))
+        axes.callbacks.connect("xlim_changed", lambda _: sync_view_fields())
+        axes.callbacks.connect("ylim_changed", lambda _: sync_view_fields())
+        sync_view_fields()
         show_near_zero()
+        if reference is not None:
+            use_main_map_view()
+            fit_points(show_errors=False)
+            redraw_points()
 
         btn_frame = ttk.Frame(dlg)
-        btn_frame.pack(fill="x", pady=8, padx=8)
+        btn_frame.grid(row=6, column=0, sticky="ew", pady=8, padx=8)
         ttk.Button(btn_frame, text="Cancel", command=dlg.destroy).pack(side="right", padx=4)
-        ttk.Button(btn_frame, text="Fit and Apply", command=apply_fit).pack(side="right", padx=4)
+        ttk.Button(btn_frame, text="Fit and Save" if reference is not None else "Fit and Apply",
+                   command=apply_fit).pack(side="right", padx=4)
         ttk.Button(btn_frame, text="Fit", command=fit_points).pack(side="right", padx=4)
         ttk.Button(btn_frame, text="Reset Points", command=reset_points).pack(side="right", padx=4)
-        ttk.Button(btn_frame, text="Full Delay Range", command=show_full_range).pack(side="left", padx=4)
-        ttk.Button(btn_frame, text="Near Time Zero", command=show_near_zero).pack(side="left", padx=4)
+        view_buttons = ttk.Frame(range_frame)
+        view_buttons.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(6, 0))
+        ttk.Button(view_buttons, text="Re-graph", command=apply_view).pack(side="left", padx=4)
+        ttk.Button(view_buttons, text="Full Delay Range", command=show_full_range).pack(side="left", padx=4)
+        ttk.Button(view_buttons, text="Near Time Zero", command=show_near_zero).pack(side="left", padx=4)
+        ttk.Button(view_buttons, text="Use Solvent Map Ranges" if reference is not None else "Use Main Map Ranges",
+                   command=use_main_map_view).pack(side="left", padx=4)
         dlg.bind("<Escape>", lambda event: dlg.destroy())
 
     def _open_soliton_chirp_dialog(self):
@@ -3688,7 +3824,7 @@ class PsTAAnalysisApp(tk.Tk):
         dlg = tk.Toplevel(self)
         dlg.title("Soliton Chirp Correction")
         dlg.transient(self)
-        dlg.grab_set()
+        make_dialog_modal(dlg)
         dlg.minsize(650, 240)
 
         ttk.Label(
@@ -3746,33 +3882,95 @@ class PsTAAnalysisApp(tk.Tk):
         Works for both old TAExperiment and new SolitonTAExperimentSelfContained.
         """
         try:
+            map_view = None
+            if self.map_ax.collections:
+                map_view = (self.map_ax.get_xlim(), self.map_ax.get_ylim())
+            trace_views = {}
+            for name, ax in (("time", self.ax_time), ("wavelength", self.ax_wl)):
+                if len(ax.lines) > 1:
+                    trace_views[name] = (ax.get_xlim(), ax.get_ylim())
+            manual_signal_range = getattr(self, "time_trace_manual_signal_range", None)
+            fitting_title = self.fitting_ta_ax.get_title()
+
             self._pull_current_dat_arrays()
 
             if hasattr(self, "update_2d_map"):
                 self.update_2d_map()
+                if map_view is not None:
+                    self.map_ax.set_xlim(*map_view[0])
+                    self.map_ax.set_ylim(*map_view[1])
+                    self.canvas_tab2.draw_idle()
 
-            # Existing traces must reflect the new baseline or chirp correction.
-            if len(self.ax_time.lines) > 1:
+            # Refresh signal values while preserving the pre-correction view.
+            if "time" in trace_views:
                 self.plot_time_slices()
-            if len(self.ax_wl.lines) > 1:
+                self.time_trace_manual_signal_range = manual_signal_range
+                self.ax_time.set_xlim(*trace_views["time"][0])
+                self.ax_time.set_ylim(*trace_views["time"][1])
+                self.canvas_time.draw_idle()
+            if "wavelength" in trace_views:
                 self.plot_wavelength_slices()
+                self.ax_wl.set_xlim(*trace_views["wavelength"][0])
+                self.ax_wl.set_ylim(*trace_views["wavelength"][1])
+                self.canvas_wl.draw_idle()
+
+            # Replotting both tabs must not switch which TA graph is shown in
+            # Fitting, or copy its temporary autoscaled limits.
+            for name, ax in (("time", self.ax_time), ("wavelength", self.ax_wl)):
+                if name in trace_views and ax.get_title() == fitting_title:
+                    self._update_fitting_ta_chart(ax)
+                    break
 
             self._update_status(success_msg)
-            messagebox.showinfo("Done", success_msg)
+            logging.getLogger("LabInterface").info(success_msg)
 
         except Exception as e:
+            logging.getLogger("LabInterface").exception("Experiment refresh failed")
             messagebox.showerror(
                 "Processing Error",
-                f"Could not refresh experiment data:\n{e}"
+                f"Could not refresh experiment data:\n{e}", parent=self
             )
             self._update_status("Error refreshing experiment data.")
             
     def on_closing(self):
-        if messagebox.askokcancel("Quit", "Do you want to quit?"):
+        if messagebox.askokcancel("Quit", "Do you want to quit?", parent=self):
+            if self.solvent_window is not None and self.solvent_window.winfo_exists():
+                self._close_solvent_page()
+                if self.solvent_window is not None:
+                    return
             self.destroy()
+
+    def report_callback_exception(self, exc_type, exc_value, traceback):
+        """Make button failures visible in a windowed bundle with no console."""
+        folder = configure_diagnostics()
+        logging.getLogger("LabInterface").error(
+            "Unhandled Tk callback", exc_info=(exc_type, exc_value, traceback))
+        if getattr(self, "_closing", False):
+            return
+        detail = f"\nDiagnostics: {folder}" if folder else ""
+        if hasattr(self, "status_label"):
+            self.status_label.config(text=f"Status: Action failed: {exc_value}")
+        messagebox.showerror("Action failed", f"{exc_value}{detail}", parent=self)
+
+    def destroy(self):
+        self._closing = True
+        pending = getattr(self, "_layout_after_id", None)
+        if pending is not None:
+            self.after_cancel(pending)
+            self._layout_after_id = None
+        super().destroy()
 
 
 if __name__ == "__main__":
+    configure_diagnostics()
+    if "--smoke-test" in sys.argv:
+        import argparse
+        from imports.AppSmokeTest import run_smoke_test
+        parser = argparse.ArgumentParser(description="Exercise the application and exit.")
+        parser.add_argument("--smoke-test", action="store_true")
+        parser.add_argument("--smoke-output", required=True)
+        args = parser.parse_args()
+        raise SystemExit(run_smoke_test(PsTAAnalysisApp, args.smoke_output))
     # Set high-DPI awareness for Windows
     try:
         from ctypes import windll

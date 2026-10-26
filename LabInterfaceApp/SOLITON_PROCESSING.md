@@ -35,6 +35,13 @@ Supply a calibration fit or select time-zero points in the interface.
 
 ## Background subtraction
 
+To run the example independently of the interface, execute
+`py -3.13 tests/test_soliton_preprocessing.py` from the repository root.
+It checks the background subtraction, opens the processed graph, and saves
+`test_outputs/soliton_preprocessed.png` plus the processed arrays in `.npz` format.
+Use `--no-show` to save without opening a window. Supply your fitted five
+coefficients using `--chirp a4 a3 a2 a1 a0`; the default zeros leave chirp unshifted.
+
 Processing order: load → unmirror if needed → sort and remove duplicate delays
 → average scans/sweeps → subtract background → correct chirp.
 

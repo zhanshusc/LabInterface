@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+from .SpectralAxis import wavelength_to_ev
 
 
 class SolitonTAExperimentSelfContained:
@@ -63,7 +64,7 @@ class SolitonTAExperimentSelfContained:
 
     @staticmethod
     def _read_matrix(path: Path) -> np.ndarray:
-        data = np.genfromtxt(path, dtype=float)
+        data = np.genfromtxt(path, dtype=float, delimiter="," if path.suffix.lower() == ".csv" else None)
         if data.ndim != 2 or data.shape[1] < 2:
             raise ValueError(f"Expected a numeric time-plus-pixels matrix in {path}.")
         # MATLAB replaces both NaN and Inf with zero before any processing.
@@ -212,7 +213,7 @@ class SolitonTAExperimentSelfContained:
             raise ValueError("Absorbance file must contain wavelength and absorbance columns.")
         spectrum: dict[str, object] = {
             "filePath": str(filePath), "notes": notes, "wavelengths": data[:, 0],
-            "eV": 1240.0 / data[:, 0], "absorbance": data[:, 1],
+            "eV": wavelength_to_ev(data[:, 0]), "absorbance": data[:, 1],
         }
         if containsVariance and data.shape[1] >= 3:
             spectrum["variance"] = data[:, 2]
@@ -228,7 +229,7 @@ class SolitonTAExperimentSelfContained:
         if data.ndim != 2 or data.shape[1] < 2:
             raise ValueError("Spectrum file must contain wavelength and intensity columns.")
         return {"filePath": str(filePath), "wavelength": data[:, 0],
-                "eV": 1240.0 / data[:, 0], "intensity": data[:, 1]}
+                "eV": wavelength_to_ev(data[:, 0]), "intensity": data[:, 1]}
 
     def importPumpSpectrum(self, filePath: str | Path) -> None:
         self.pumpSpectrum = self._import_intensity_spectrum(filePath)

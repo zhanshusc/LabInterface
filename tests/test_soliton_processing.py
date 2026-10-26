@@ -1,6 +1,7 @@
 """Numerical regressions for both source and packaged Soliton processors."""
-import importlib.util
+import importlib
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
@@ -8,14 +9,13 @@ import numpy as np
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 
 
 class SolitonProcessingTests(unittest.TestCase):
     def models(self):
-        for folder in (ROOT / 'imports', ROOT / 'LabInterfaceApp/imports'):
-            spec = importlib.util.spec_from_file_location('soliton_model', folder / 'SolitonTAExperimentSelfContained.py')
-            module = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(module)
+        for prefix in ('imports', 'LabInterfaceApp.imports'):
+            module = importlib.import_module(prefix + '.SolitonTAExperimentSelfContained')
             yield module.SolitonTAExperimentSelfContained
 
     def test_background_and_reapplication(self):
