@@ -1,4 +1,4 @@
-"""Tk canvas lifetime management and diagnostics for the windowed application."""
+"""Windowed startup diagnostics and Tk dialog support; reports stay local."""
 import faulthandler
 import logging
 from logging.handlers import RotatingFileHandler
@@ -6,11 +6,9 @@ import os
 from pathlib import Path
 import platform
 import sys
-import tkinter as tk
-
-from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg as TkCanvas
 
 _fatal_stream = None
+_diagnostic_folder = None
 
 
 def make_dialog_modal(dialog):
@@ -24,7 +22,9 @@ def make_dialog_modal(dialog):
 
 def configure_diagnostics():
     """Keep diagnostics outside the signed/read-only application bundle."""
-    global _fatal_stream
+    global _fatal_stream, _diagnostic_folder
+    if _diagnostic_folder is not None:
+        return _diagnostic_folder
     override = os.environ.get("LABINTERFACE_LOG_DIR")
     if override:
         folder = Path(override)
@@ -47,6 +47,7 @@ def configure_diagnostics():
             faulthandler.enable(file=_fatal_stream, all_threads=True)
         logger.info("Startup: Python %s; %s; machine=%s; frozen=%s", platform.python_version(),
                     platform.platform(), platform.machine(), getattr(sys, "frozen", False))
+        _diagnostic_folder = folder
         return folder
     except OSError:
         # An unwritable log directory must not prevent the lab application opening.
@@ -55,21 +56,24 @@ def configure_diagnostics():
         return None
 
 
-class FigureCanvasTkAgg(TkCanvas):
-    """Cancel Tk callbacks while the canvas still exists, including dialog Close."""
+def install_exception_handler():
+    """Show a plain error message rather than a disconnected reporting form."""
+    def handle(kind, value, trace):
+        if issubclass(kind, (KeyboardInterrupt, SystemExit)):
+            return sys.__excepthook__(kind, value, trace)
+        folder = configure_diagnostics()
+        logging.getLogger("LabInterface").critical("Application failure", exc_info=(kind, value, trace))
+        try:
+            from tkinter import messagebox
+            detail = f"\n\nLocal diagnostics: {folder}" if folder else ""
+            messagebox.showerror("Lab Interface", f"{value}\n\nPlease report this directly to the application owner.{detail}")
+        except Exception:
+            sys.__excepthook__(kind, value, trace)
+    sys.excepthook = handle
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.get_tk_widget().bind("<Destroy>", self._cancel_pending_callbacks, add="+")
 
-    def _cancel_pending_callbacks(self, event):
-        if event.widget is not self.get_tk_widget():
-            return
-        for name in ("_idle_draw_id", "_event_loop_id"):
-            pending = getattr(self, name, None)
-            if pending is not None:
-                try:
-                    self.get_tk_widget().after_cancel(pending)
-                except tk.TclError:
-                    pass
-                setattr(self, name, None)
+def __getattr__(name):
+    if name == "FigureCanvasTkAgg":
+        from .PlotlyCanvas import PlotlyFigureCanvas
+        return PlotlyFigureCanvas
+    raise AttributeError(name)

@@ -1,19 +1,30 @@
+from imports.RuntimeSupport import configure_diagnostics, install_exception_handler
+
+if __name__ == "__main__":
+    configure_diagnostics()
+    install_exception_handler()
+
+# Import the native WebView before Tk/AppKit startup when it is installed.
+try:
+    import tkwry as _plotly_webview_runtime
+except ImportError:
+    _plotly_webview_runtime = None
+
 import tkinter as tk
 from tkinter import ttk
 from tkinter import messagebox  
 from tkinter import filedialog
 from tkinter import simpledialog
 import matplotlib
-# The packaged app embeds Tk canvases. Do not let macOS select a second GUI
-# event loop (MacOSX/Qt) through pyplot or user matplotlib configuration.
-matplotlib.use("TkAgg")
+# Plotly renders the embedded graphs; Matplotlib only supplies their models.
+# Avoid starting a second macOS GUI backend through pyplot or user settings.
+matplotlib.use("Agg")
 from matplotlib.figure import Figure
 from matplotlib import colormaps
 from matplotlib.colors import TwoSlopeNorm
-from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk
+from imports.PlotlyCanvas import PlotlyNavigationToolbar as NavigationToolbar2Tk, export_plotly_canvases
 import numpy as np
 import pandas as pd
-import threading
 from pathlib import Path
 import os
 import logging
@@ -25,6 +36,8 @@ from imports.SolitonTAExperimentSelfContained import SolitonTAExperimentSelfCont
 from imports.SolventReference import SolventReferenceMixin
 from imports.SpectralAxis import convert_spectral_axis, ev_to_wavelength, wavelength_to_ev
 from imports.RuntimeSupport import FigureCanvasTkAgg, configure_diagnostics, make_dialog_modal
+from imports.DataExport import save_ta_data
+from scipy.signal import convolve
 
 try:
     from scipy.optimize import least_squares
@@ -36,63 +49,6 @@ try:
 except ImportError:
     SdtFile = None
 
-# Wavelength and time slices based on comma separated list of values
-# implement min and max fitting for the heatmap where any value above the maximum or below the minimum becomes it.
-# Ideally use the bar on the heatmap  
-
-# 03/26 1. Call functions from new Python experiment classes
-# 2. Wavelength to energy space - Note: When you go from energy to wavelength for absorption it does not matter, but for counts you need apply a jacobian. 
-##Low prio Getting the basics right -> Anyything that can be seen as a historgam florescence and phosphoflorescence needs adjustments 
-# 1 - 10% excitation fraction 
-# 3. Plot the ground state spectrum, the florescnece as well 
-
-# Time-Domain is actually spectral slices -> Pick range + plot ground state and florescence 
-# Spectral slices average between some range of delays 1 dropdown menu on Time(ps), comma to implement table for averaging ranges of times
-### Table: top is top bounds, bottom is bottom bounds 
-# Wavelength-Domain is Kinetics trace 
-
-# Normalization -> kinetics traces point divided by max possible val 
-# waterfall: shift apart the different spectral slices 
-# Compare across objects on the same graph (time traces: solvent vs experiment)
-# Ideally in slices and traces have both the option to analyze raw and preprocessed 
-
-
-
-# When plotting Ground state and Fluorescence have the user input scaling factor
-# Plot: scaling factor * absorbance at any given wavelength. 
-# After the buttons have been clicked have a box for show or don't show for fluorescece and ground state
-
-# For wavelength average within ranges to smooth it out, binning 
-# binning should be optional for both spectral and time 
-# select ranges of time
-# Ranges for the 2D map view 
-# Remove pubchem search 
-# And declasssify
-# Comma separated lists or a table that averages wavelength ranges instead of discrete individual wavelengths. 
-# [Range , Range] average to obtain value at time.
-
-
-# Packaging the software to be readily sendable. 
-# .exe is ideal 
-
-# TCSPC
-# .Sdt files
-# https://github.com/cgohlke/sdtfile/
-# https://github.com/glotaran/pyglotaran
-# Instrument response function 
-# Convolution of IRF(instrument response function ) with exp^-t/lambda 
-# scaling factor exists 
-# Select 1 2 or 3 exponentials
-# Linear vs log scaling linear on x log on y 
-
-
-# 1. Cut pubchem search out
-# 2. Implement new interface features
-# 3. TCSPC functionality reconstruction via python
-# 4. MATLAB processing translated into Python
-
-# Use reversed RdBu: negative signals blue, positive signals red.
-# Plotly 
 class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
     """
     A Python tkinter application replicating the psTA Analysis Suite
@@ -144,12 +100,8 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         # Bottom Status Bar 
         self._create_status_bar()
 
-        # Data Containers 
-        # Data is the container for the primary data - ie experiment being analzyed 
-        # data 2 is a place holder for TCSPC for future use
-        # 1 set of wavelength and times place holder for now, if need be duplica
+        # Active transient-absorption matrix and its display coordinates.
         self.data = None
-        self.data2 = None
         self.wavelength = None
         self.times = None
 
@@ -214,17 +166,6 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             data_io_frame, text="Load TCSPC Decay", command=self.import_tcspc_decay).pack(fill='x', pady=2)
         
         
-        ttk.Button(
-            data_io_frame, text="Load nsTA Data (optional)", command=self.placeholder_command
-        ).pack(fill='x', pady=2)
-        
-        self.combine_zeros_var = tk.BooleanVar()
-        ttk.Checkbutton(
-            data_io_frame, 
-            text="Include zeros (1 ns–50 ns)", 
-            variable=self.combine_zeros_var
-        ).pack(fill='x', pady=5)
-
         #  Preprocessing 
         preproc_frame = ttk.LabelFrame(frame, text="Preprocessing", padding="10")
         preproc_frame.pack(fill='x', pady=5)
@@ -238,38 +179,30 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             preproc_frame, text="Dispersion Correction", command=self.dispersion_correction
         ).pack(fill='x', pady=2)
 
-        # Sub-section: Outlier Removal
-        outlier_frame = ttk.LabelFrame(preproc_frame, text="Outlier Removal", padding="10")
-        outlier_frame.pack(fill='x', pady=10)
-        
-        ttk.Label(outlier_frame, text="Sensitivity (0-1):").pack()
-        self.sensitivity_slider = ttk.Scale(outlier_frame, from_=0, to=1, orient='horizontal')
-        self.sensitivity_slider.pack(fill='x', pady=2)
 
-        self.show_before_after_var = tk.BooleanVar()
-        ttk.Checkbutton(
-            outlier_frame, 
-            text="Show before/after plots", 
-            variable=self.show_before_after_var
-        ).pack(fill='x', pady=2)
+    def _create_plot_canvas(self, figure, parent, *, on_click=None):
+        container = ttk.Frame(parent)
+        canvas = FigureCanvasTkAgg(figure, master=container)
+        if on_click is not None:
+            canvas.mpl_connect("button_press_event", on_click)
+        canvas.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        canvas.container = container
+        return canvas
 
-        ttk.Label(outlier_frame, text="Select wavelength (nm):").pack()
-        self.wavelength_combo = ttk.Combobox(
-            outlier_frame, 
-            values=["(no data loaded)", "500", "520", "550"]
-        )
-        self.wavelength_combo.current(0)
-        self.wavelength_combo.pack(fill='x', pady=2)
-
-        ttk.Button(
-            outlier_frame, text="Clean Outliers", command=self.placeholder_command
-        ).pack(fill='x', pady=5)
-        # End Outlier Sub-section
-
-        ttk.Button(
-            preproc_frame, text="Recompute Average", command=self.placeholder_command
-        ).pack(fill='x', pady=5)
-        
+    @staticmethod
+    def _wrap_plot_controls(parent, groups):
+        """Keep graph controls reachable when the center pane is narrowed."""
+        layout = {"columns": None}
+        def arrange(event):
+            width = max(group.winfo_reqwidth() for group in groups) + 12
+            columns = max(1, min(len(groups), event.width // max(width, 1)))
+            if columns == layout["columns"]:
+                return
+            layout["columns"] = columns
+            for index, group in enumerate(groups):
+                group.grid(row=index // columns, column=index % columns,
+                           sticky="w", padx=5, pady=2)
+        parent.bind("<Configure>", arrange, add="+")
 
     def _create_middle_panel(self):
         """Populates the Middle Panel (Visualization & Diagnostics)"""
@@ -387,9 +320,9 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             ha='center', va='center', transform=self.ax_time.transAxes,
             fontsize=12, color='gray', alpha=0.5
         )
-        self.canvas_time = FigureCanvasTkAgg(self.fig_time, master=tab1)
+        self.canvas_time = self._create_plot_canvas(self.fig_time, tab1)
         self.canvas_time.draw()
-        self.canvas_time.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.canvas_time.container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
 
         # Populate Tab 2: Wavelength-domain Traces
@@ -457,9 +390,9 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             ha='center', va='center', transform=self.ax_wl.transAxes,
             fontsize=12, color='gray', alpha=0.5
         )
-        self.canvas_wl = FigureCanvasTkAgg(self.fig_wl, master=tab4)
+        self.canvas_wl = self._create_plot_canvas(self.fig_wl, tab4)
         self.canvas_wl.draw()
-        self.canvas_wl.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.canvas_wl.container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
 
         # Populate Tab 3: 2D Map View
@@ -486,37 +419,32 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             tab2_controls, text="Reset", command=self.reset_map_clamp
         ).pack(side='left', padx=5)
 
+        map_selection_controls = ttk.Frame(tab2)
+        map_selection_controls.pack(fill="x", pady=(0, 3))
         self.colorbar_toggle_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(
-            tab2_controls, text="Show Colorbar", variable=self.colorbar_toggle_var
+            map_selection_controls, text="Show Colorbar", variable=self.colorbar_toggle_var,
+            command=self.update_2d_map
         ).pack(side='left', padx=5)
+        ttk.Button(map_selection_controls, text="Plot selected slices",
+                   command=self._plot_selected_map_slices).pack(side="left", padx=5)
+        self._map_selection = None
 
         map_axis_controls = ttk.Frame(tab2)
         map_axis_controls.pack(fill="x", pady=(0, 4))
-        ttk.Label(map_axis_controls, text="Spectral axis:").pack(side="left", padx=5)
-        ttk.Combobox(
-            map_axis_controls,
-            textvariable=self.spectral_axis_mode_var,
-            values=["Energy (eV)", "Wavelength (nm)", "Pixel"],
-            state="readonly",
-            width=18,
-        ).pack(side="left", padx=5)
-        ttk.Label(map_axis_controls, text="Spectral scale:").pack(side="left", padx=(15, 5))
-        ttk.Combobox(
-            map_axis_controls,
-            textvariable=self.spectral_scale_var,
-            values=scale_choices,
-            state="readonly",
-            width=10,
-        ).pack(side="left", padx=5)
-        ttk.Label(map_axis_controls, text="Time scale:").pack(side="left", padx=(15, 5))
-        ttk.Combobox(
-            map_axis_controls,
-            textvariable=self.time_scale_var,
-            values=scale_choices,
-            state="readonly",
-            width=10,
-        ).pack(side="left", padx=5)
+        groups = []
+        for label, variable, values, width in (
+            ("Spectral axis", self.spectral_axis_mode_var, ["Energy (eV)", "Wavelength (nm)", "Pixel"], 18),
+            ("Spectral scale", self.spectral_scale_var, scale_choices, 10),
+            ("Time scale", self.time_scale_var, scale_choices, 10),
+        ):
+            group = ttk.Frame(map_axis_controls)
+            ttk.Label(group, text=label).pack(anchor="w")
+            ttk.Combobox(group, textvariable=variable, values=values,
+                         state="readonly", width=width).pack(fill="x")
+            group.grid(row=0, column=len(groups), sticky="w", padx=5, pady=2)
+            groups.append(group)
+        self._wrap_plot_controls(map_axis_controls, groups)
 
 
         # Add Matplotlib Plot Canvas (UIAxes_Map)
@@ -527,9 +455,9 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         self.map_ax.set_ylabel("Time (log scale)")
         self.map_ax.text(0.5, 0.5, "UIAxes_Map", horizontalalignment='center', verticalalignment='center', transform=self.map_ax.transAxes, fontsize=16, color='gray', alpha=0.5)
 
-        self.canvas_tab2 = FigureCanvasTkAgg(self.map_fig, master=tab2)
+        self.canvas_tab2 = self._create_plot_canvas(self.map_fig, tab2, on_click=self._on_ta_map_click)
         self.canvas_tab2.draw()
-        self.canvas_tab2.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+        self.canvas_tab2.container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
         self.spectral_axis_mode_var.trace_add("write", self._on_graph_axis_controls_changed)
         self.spectral_scale_var.trace_add("write", self._on_graph_axis_controls_changed)
@@ -551,10 +479,10 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         self.fitting_ta_ax.grid(True)
         self.fitting_ta_ax.text(0.5, 0.5, "Graph TA data to populate this chart", horizontalalignment='center', verticalalignment='center', transform=self.fitting_ta_ax.transAxes, fontsize=12, color='gray', alpha=0.5)
         
-        self.canvas_tab3_top = FigureCanvasTkAgg(self.fitting_ta_fig, master=tab3_main_frame)
+        self.canvas_tab3_top = self._create_plot_canvas(self.fitting_ta_fig, tab3_main_frame)
         self.canvas_tab3_top.draw()
         tab3_main_frame.add(
-            self.canvas_tab3_top.get_tk_widget(), minsize=100, stretch="always",
+            self.canvas_tab3_top.container, minsize=160, stretch="always",
         )
 
         # Bottom Plot: TCSPC
@@ -566,10 +494,10 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         self.fitting_tcspc_ax.grid(True)
         self.fitting_tcspc_ax.text(0.5, 0.5, "Graph TCSPC data to populate this chart", horizontalalignment='center', verticalalignment='center', transform=self.fitting_tcspc_ax.transAxes, fontsize=12, color='gray', alpha=0.5)
         
-        self.canvas_tab3_bot = FigureCanvasTkAgg(self.fitting_tcspc_fig, master=tab3_main_frame)
+        self.canvas_tab3_bot = self._create_plot_canvas(self.fitting_tcspc_fig, tab3_main_frame)
         self.canvas_tab3_bot.draw()
         tab3_main_frame.add(
-            self.canvas_tab3_bot.get_tk_widget(), minsize=100, stretch="always",
+            self.canvas_tab3_bot.container, minsize=160, stretch="always",
         )
 
 
@@ -624,10 +552,9 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         self.tcspc_ax = self.tcspc_fig.add_subplot(111)
         self._draw_tcspc_empty_plot()
 
-        self.tcspc_canvas = FigureCanvasTkAgg(self.tcspc_fig, master=tab5)
+        self.tcspc_canvas = self._create_plot_canvas(self.tcspc_fig, tab5)
         self.tcspc_canvas.draw()
-        self.tcspc_canvas.get_tk_widget().pack(side=tk.TOP, fill=tk.BOTH, expand=True)
-
+        self.tcspc_canvas.container.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
 
     def _create_right_panel(self):
         """Populates the Right Panel with a dynamic tab-specific top area and shared exports."""
@@ -644,22 +571,64 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         export_frame.pack(fill='x', pady=5, side='bottom')
 
         ttk.Button(
-            export_frame, text="Save Cleaned Data", command=self.placeholder_command
+            export_frame, text="Save Processed TA Data", command=self.export_processed_ta_data
         ).pack(fill='x', pady=2)
 
-        ttk.Label(export_frame, text="Export Plots:").pack()
-        self.export_plot_combo = ttk.Combobox(
-            export_frame,
-            values=["PNG", "PDF", "SVG"]
-        )
-        self.export_plot_combo.current(0)
-        self.export_plot_combo.pack(fill='x', pady=2)
-
         ttk.Button(
-            export_frame, text="Save Report", command=self.placeholder_command
+            export_frame, text="Save Current Graph(s) as PNG", command=self.export_current_graph_png
         ).pack(fill='x', pady=2)
 
         self._update_right_panel_for_active_tab()
+
+    def export_processed_ta_data(self):
+        if self.proc_dat is None:
+            messagebox.showwarning("No TA Data", "Load TA data before exporting.", parent=self)
+            return
+        source = Path(str(getattr(self.proc_dat, "fileName", "TA"))).stem
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Save processed TA matrix", initialfile=f"{source}_processed.mat",
+            defaultextension=".mat",
+            filetypes=[("MATLAB TA struct", "*.mat"), ("CSV matrix with axes", "*.csv")])
+        if not path:
+            return
+        try:
+            save_ta_data(path, self.proc_dat, self.pipeline_type,
+                         soliton_has_energy_calibration=getattr(self, "soliton_has_energy_calibration", False))
+            self._update_status(f"Processed TA data saved: {path}")
+        except Exception as exc:
+            logging.getLogger("LabInterface").exception("TA export failed")
+            messagebox.showerror("Data Export Error", str(exc), parent=self)
+
+    def _current_export_figures(self):
+        active = self._active_middle_tab_text()
+        names = {
+            "Time-Domain Traces": ("fig_time",),
+            "Wavelength-Domain Traces": ("fig_wl",),
+            "2D Map View": ("map_fig",),
+            "Fitting": ("fitting_ta_fig", "fitting_tcspc_fig"),
+            "TCSPC Exponential Fit": ("tcspc_fig",),
+        }
+        return [getattr(self, name) for name in names.get(active, ())]
+
+    def export_current_graph_png(self):
+        figures = self._current_export_figures()
+        if not figures:
+            messagebox.showwarning("No Graph", "Select a tab containing a graph.", parent=self)
+            return
+        tab_name = self._active_middle_tab_text().lower().replace(" ", "_")
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Save displayed graphs as PNG", initialfile=f"{tab_name}.png",
+            defaultextension=".png", filetypes=[("PNG image", "*.png")])
+        if not path:
+            return
+        try:
+            self.update_idletasks()
+            export_plotly_canvases(path, [figure.canvas for figure in figures],
+                on_saved=lambda: self._update_status(f"Displayed Plotly graph(s) saved: {path}"),
+                on_error=lambda error: messagebox.showerror("Graph Export Error", str(error), parent=self) if not getattr(self, "_closing", False) else None)
+        except Exception as exc:
+            logging.getLogger("LabInterface").exception("Graph export failed")
+            messagebox.showerror("Graph Export Error", str(exc), parent=self)
 
     def _on_middle_tab_changed(self, event=None):
         if getattr(self, "_closing", False):
@@ -888,7 +857,7 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         target_ax.cla()
 
         for source_line in source_ax.get_lines():
-            if not source_line.get_visible():
+            if not source_line.get_visible() or source_line.get_gid() in ("lab-inspector", "lab-selection"):
                 continue
 
             target_ax.plot(
@@ -956,46 +925,12 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         )
 
     def _create_fitting_right_controls(self, parent):
-        """Original Kinetic Fitting layout, preserved for the Fitting tab."""
-        fit_frame = ttk.LabelFrame(parent, text="Kinetic Fitting", padding="10")
-        fit_frame.pack(fill='x', pady=5)
+        frame = ttk.LabelFrame(parent, text="Fit comparison", padding=12)
+        frame.pack(fill="x", pady=5)
+        ttk.Label(frame, text="This view shows your latest TA and TCSPC plots.\nFit the fluorescence decay in the TCSPC fitting tab.",
+                  wraplength=280, justify="left").pack(fill="x", pady=6)
+        ttk.Button(frame, text="Open TCSPC fitting", command=lambda: self.tab_control.select(self.tcspc_tab)).pack(fill="x", pady=6)
 
-        ttk.Label(fit_frame, text="Fit Mode:").pack()
-        self.fit_mode_combo = ttk.Combobox(
-            fit_frame,
-            values=["single exp", "bi exp", "tri exp"]
-        )
-        self.fit_mode_combo.current(0)
-        self.fit_mode_combo.pack(fill='x', pady=2)
-
-        fit_range_frame = ttk.Frame(fit_frame)
-        fit_range_frame.pack(fill='x', pady=5)
-
-        ttk.Label(fit_range_frame, text="Fit Range:").pack(side='left')
-        self.fit_start_entry = ttk.Entry(fit_range_frame, width=7)
-        self.fit_start_entry.insert(0, "start ps")
-        self.fit_start_entry.pack(side='left', padx=2)
-
-        self.fit_end_entry = ttk.Entry(fit_range_frame, width=7)
-        self.fit_end_entry.insert(0, "end ns")
-        self.fit_end_entry.pack(side='left', padx=2)
-
-        ttk.Button(
-            fit_frame, text="Perform Fit", command=self.placeholder_command
-        ).pack(fill='x', pady=5)
-
-        ttk.Label(fit_frame, text="Fit Results:").pack()
-        self.results_text = tk.Text(fit_frame, height=8, width=30)
-        self.results_text.insert(
-            '1.0', "τ₁, τ₂, amplitudes, χ²...\n"
-        )
-        self.results_text.config(state='disabled', bg='#f0f0f0')
-        self.results_text.pack(fill='x', expand=True, pady=5)
-
-
-    # ------------------------------------------------------------------
-    # TCSPC exponential fitting interface and calculations
-    # ------------------------------------------------------------------
     def _create_tcspc_right_controls(self, parent):
         """Build controls used by the TCSPC Exponential Fit tab."""
         fit_frame = ttk.LabelFrame(parent, text="TCSPC Exponential Fit", padding="12")
@@ -1345,7 +1280,7 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         ax_res.set_ylabel("Residual")
         ax_res.grid(True)
 
-        self.tcspc_fig.tight_layout()
+        self.tcspc_fig.subplots_adjust(left=.14, right=.98, top=.91, bottom=.14)
         self.tcspc_canvas.draw()
         self._update_fitting_tcspc_chart()
 
@@ -1520,7 +1455,9 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             pure_decay += amplitude * np.exp(-time_from_start / tau_ns)
         pure_decay[time_ns < t0] = 0.0
 
-        model = np.convolve(shifted_irf, pure_decay, mode="full")[: len(time_ns)]
+        # Auto selection uses FFT convolution for long histograms instead of
+        # quadratic work on every optimizer evaluation.
+        model = convolve(shifted_irf, pure_decay, mode="full", method="auto")[: len(time_ns)]
         irf_area = shifted_irf.sum()
         if irf_area > 0:
             model = model / irf_area
@@ -1607,6 +1544,15 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         decay = np.asarray(self.tcspc_decay_raw, dtype=float).copy()
         irf_time_ns = np.asarray(self.tcspc_irf_time_ns, dtype=float).copy()
         irf = np.asarray(self.tcspc_irf_raw, dtype=float).copy()
+
+        for label, axis, counts in (("Decay", time_ns, decay), ("IRF", irf_time_ns, irf)):
+            if (axis.ndim != 1 or counts.shape != axis.shape or axis.size < 2
+                    or not np.all(np.isfinite(axis)) or not np.all(np.isfinite(counts))
+                    or np.any(counts < 0) or np.any(np.diff(axis) <= 0)):
+                raise ValueError(f"{label} needs matching finite, increasing times and nonnegative counts.")
+        spacing = np.diff(time_ns)
+        if not np.allclose(spacing, spacing[0], rtol=1e-5, atol=1e-10):
+            raise ValueError("TCSPC reconvolution requires evenly spaced decay times.")
 
         decay, decay_divisor = self._tcspc_divide_nonzero_by_first_nonzero(decay, "Decay")
         irf, irf_divisor = self._tcspc_divide_nonzero_by_first_nonzero(irf, "IRF")
@@ -2203,19 +2149,6 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         # self.progress_bar.pack(side='right', padx=10)
         # Uncomment above to show. We'll leave it hidden for now.
 
-    def placeholder_command(self):
-        """A placeholder function for button clicks."""
-        messagebox.showinfo("Placeholder", "This function is not yet implemented.")
-        
-        # Example of updating status bar
-        self.status_label.config(text="Status: Action triggered.")
-        
-        # Example of using progress bar
-        # self.progress_bar.pack(side='right', padx=10)
-        # self.progress_bar.start(10)
-        # self.after(2000, self.progress_bar.stop)
-        # self.after(2000, lambda: self.progress_bar.pack_forget())
-        # self.after(2000, lambda: self.status_label.config(text="Status: Ready."))
     def load_data(self):
         file_path = filedialog.askopenfilename(
             parent=self,
@@ -2511,6 +2444,7 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
 
         if hasattr(self, "right_dynamic_frame"):
             self._update_right_panel_for_active_tab()
+
 
     def _parse_slice_values(self, text: str, label: str):
         """Parse a comma-separated string into a sorted list of floats.
@@ -3277,8 +3211,10 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         color_norm = self._ta_map_color_norm(vmin, vmax)
 
         # Keep the previous map intact if validation rejects the new settings.
+        self.canvas_tab2.interaction.clear_hover()
         self.map_fig.clear()
         self.map_ax = self.map_fig.add_subplot(111)
+        self.map_fig.subplots_adjust(left=.12, right=.95, bottom=.12, top=.93)
 
         # Clamp the data so values outside [vmin, vmax] are pinned to the boundary
         display_data = np.clip(plotted_data, vmin, vmax)
@@ -3293,9 +3229,10 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             cmap="RdBu_r",
             norm=color_norm,
         )
+        self.map_ax._lab_heatmap_data = (plotted_spectral, plotted_times, plotted_data)
 
         spectral_quantity, spectral_units, _ = self._spectral_axis_metadata()
-        self.map_ax.set_title("2D Map View (TA Mean)")
+        self.map_ax.set_title("2D Map View")
         self.map_ax.set_xlabel(f"{spectral_quantity} ({spectral_units})")
         self.map_ax.set_ylabel("Time (ps)")
         self._apply_selected_scale(
@@ -3311,8 +3248,41 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         else:
             self.map_colorbar = None
 
+        row, column = self._map_selection or (int(np.argmin(abs(self.times - 1))),
+                                             int(np.nanargmin(abs(self.wavelength - np.nanmedian(self.wavelength)))))
+        if row >= self.times.size or not time_mask[row]:
+            valid = np.flatnonzero(time_mask)
+            row = int(valid[np.argmin(abs(self.times[valid] - 1))])
+        if column >= self.wavelength.size or not spectral_mask[column]:
+            column = int(np.flatnonzero(spectral_mask)[0])
+        self._map_selection = (row, column)
+        self._map_vertical = self.map_ax.axvline(self.wavelength[column], color=".25", lw=.8, ls="--", gid="lab-selection")
+        self._map_horizontal = self.map_ax.axhline(self.times[row], color=".25", lw=.8, ls="--", gid="lab-selection")
         # Redraw the canvas
         self.canvas_tab2.draw()
+
+    def _on_ta_map_click(self, event):
+        if event.inaxes is not self.map_ax or event.xdata is None or event.ydata is None or self.data is None:
+            return
+        row = int(np.nanargmin(abs(self.times - event.ydata)))
+        column = int(np.nanargmin(abs(self.wavelength - event.xdata)))
+        self._map_selection = (row, column)
+        self._map_vertical.set_xdata([self.wavelength[column]] * 2)
+        self._map_horizontal.set_ydata([self.times[row]] * 2)
+        self.canvas_tab2.draw_idle()
+        _, units, _ = self._spectral_axis_metadata()
+        self._update_status(f"Selected {self.wavelength[column]:.6g} {units}, {self.times[row]:.6g} ps; ΔA={self.data[row, column]:.6g}. Plot selected slices to use the trace tabs.")
+
+    def _plot_selected_map_slices(self):
+        if self.data is None or self._map_selection is None:
+            messagebox.showwarning("No TA Selection", "Load TA data and click a point on the map.", parent=self)
+            return
+        row, column = self._map_selection
+        self.time_slice_var.set(f"{self.times[row]:.12g}")
+        self.wl_slice_var.set(f"{self.wavelength[column]:.12g}")
+        self.plot_time_slices()
+        self.plot_wavelength_slices()
+        self._update_status("Selected TA spectrum and kinetic trace plotted in the trace tabs and Fitting.")
             
     def background_correction(self):
         """
@@ -3545,7 +3515,7 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             dlg,
             text=(
                 "Left-click the time-zero feature across the spectrum. Right-click removes the nearest point. "
-                "Use the Matplotlib toolbar to zoom or pan and choose the polynomial order. "
+                "Use the graph toolbar to zoom or pan and choose the polynomial order. "
                 + ("Fit and Save retains the solvent chirp without changing the signal."
                    if reference is not None else "Use Fit and Apply to correct the signal.")
             ),
@@ -3598,6 +3568,7 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             cmap="RdBu_r",
             norm=self._ta_map_color_norm(-color_limit, color_limit),
         )
+        axes._lab_heatmap_data = (display_axis, times, ta_data)
         figure.colorbar(mesh, ax=axes, label="Transient Absorption / OD")
         axes.set(
             title="Select time zero — before the new chirp correction",
@@ -3947,10 +3918,10 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
             "Unhandled Tk callback", exc_info=(exc_type, exc_value, traceback))
         if getattr(self, "_closing", False):
             return
-        detail = f"\nDiagnostics: {folder}" if folder else ""
+        detail = f"\nLocal diagnostics: {folder}" if folder else ""
         if hasattr(self, "status_label"):
             self.status_label.config(text=f"Status: Action failed: {exc_value}")
-        messagebox.showerror("Action failed", f"{exc_value}{detail}", parent=self)
+        messagebox.showerror("Action failed", f"{exc_value}\n\nPlease report this directly to the application owner.{detail}", parent=self)
 
     def destroy(self):
         self._closing = True
@@ -3961,21 +3932,28 @@ class PsTAAnalysisApp(SolventReferenceMixin, tk.Tk):
         super().destroy()
 
 
-if __name__ == "__main__":
+def main(argv=None):
     configure_diagnostics()
-    if "--smoke-test" in sys.argv:
+    install_exception_handler()
+    argv = sys.argv[1:] if argv is None else argv
+    if "--smoke-test" in argv:
         import argparse
         from imports.AppSmokeTest import run_smoke_test
         parser = argparse.ArgumentParser(description="Exercise the application and exit.")
         parser.add_argument("--smoke-test", action="store_true")
         parser.add_argument("--smoke-output", required=True)
-        args = parser.parse_args()
-        raise SystemExit(run_smoke_test(PsTAAnalysisApp, args.smoke_output))
-    # Set high-DPI awareness for Windows
-    try:
-        from ctypes import windll
-        windll.shcore.SetProcessDpiAwareness(1)
-    except:
-        pass # Fails on non-Windows systems
+        args = parser.parse_args(argv)
+        return run_smoke_test(PsTAAnalysisApp, args.smoke_output)
+    if sys.platform == "win32":
+        try:
+            from ctypes import windll
+            windll.shcore.SetProcessDpiAwareness(1)
+        except (AttributeError, OSError):
+            pass
     app = PsTAAnalysisApp()
     app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

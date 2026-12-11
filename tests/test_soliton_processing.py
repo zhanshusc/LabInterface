@@ -55,14 +55,12 @@ class SolitonProcessingTests(unittest.TestCase):
                 np.testing.assert_allclose(dat.TAMeanSorted[:, 0], [4., 6., 10.])
                 np.testing.assert_allclose(dat.TAMeanSortedBackgroundSub_CC[:, 0], [-1., 1., 5.])
 
-    def test_repository_example(self):
-        scan = next((ROOT / 'TA_andAbsFilesForTommy').rglob('scan1_unref_DOD.txt'))
+    def test_soliton_fixture(self):
+        scan = ROOT / 'tests' / 'fixtures' / 'soliton' / 'scan1_unref_DOD.txt'
         for model in self.models():
             with self.subTest(model=model):
                 raw = np.genfromtxt(scan)
-                pixels = np.arange(1, raw.shape[1], dtype=float)
-                squared_energy = 12.4698**2 - 2.7639e5 / (pixels + 1.3204e3)
-                energy = np.sqrt(np.maximum(squared_energy, 0.))
+                energy = np.linspace(1.5, 3.5, raw.shape[1] - 1)
                 dat = model(scan.parent, scan.name, 1)
                 dat.mainSoliton_SC(energy, True, -1.85)
                 count = dat.backgroundSubtractionUpperBoundInxed + 1

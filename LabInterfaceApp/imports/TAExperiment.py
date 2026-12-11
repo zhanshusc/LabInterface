@@ -357,6 +357,8 @@ class TAExperiment:
             raise ValueError("Dispersion coefficients must be a non-empty sequence of finite values.")
         self.dispersionFitCoefficients = coefficients
         self.buildDispersionFit()
+        # Replacing a chirp fit must start from the unshifted scan means.
+        self.combine_scans()
         self.dispersionCorrectData()
 
     def correctDispersion(self, coefficients: Sequence[float] | None = None) -> None:

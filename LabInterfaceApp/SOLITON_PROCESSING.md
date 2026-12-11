@@ -1,6 +1,7 @@
 # Soliton processing inputs
 
-These inputs come from `MatlabItems/Example_of_using_SolitonTAExperimentSelfContained_class.m`.
+These inputs come from the research workspace's
+`matlab_reference/Example_of_using_SolitonTAExperimentSelfContained_class.m`.
 Use the example values only for that acquisition; other experiments need their
 own calibration, background cutoff, and chirp fit.
 
@@ -38,7 +39,9 @@ Supply a calibration fit or select time-zero points in the interface.
 To run the example independently of the interface, execute
 `py -3.13 tests/test_soliton_preprocessing.py` from the repository root.
 It checks the background subtraction, opens the processed graph, and saves
-`test_outputs/soliton_preprocessed.png` plus the processed arrays in `.npz` format.
+`outputs/soliton_preprocessed.png` in the research workspace plus the processed
+arrays in `.npz` format. Research locations can be configured with
+`LABINTERFACE_RESEARCH_DIR`, `LABINTERFACE_DATA_DIR`, and `LABINTERFACE_OUTPUT_DIR`.
 Use `--no-show` to save without opening a window. Supply your fitted five
 coefficients using `--chirp a4 a3 a2 a1 a0`; the default zeros leave chirp unshifted.
 

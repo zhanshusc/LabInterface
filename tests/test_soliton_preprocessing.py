@@ -18,11 +18,12 @@ sys.path.insert(0, str(ROOT))
 
 from imports.SolitonTAExperimentSelfContained import SolitonTAExperimentSelfContained
 from imports.SpectralAxis import ev_to_wavelength
+from research_paths import data_directory, output_directory
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    sample_folder = ROOT / 'TA_andAbsFilesForTommy' / (
+    sample_folder = data_directory() / 'TA_andAbsFilesForTommy' / (
         'Pyrazine_7p8mM_HPLCWater_73nJ_3H_MApump_ODjustunder0p5_20260314_309pm_8000shots_mirrored'
     )
     parser.add_argument('--scan', type=Path, default=sample_folder / 'scan1_unref_DOD.txt')
@@ -35,7 +36,7 @@ def main():
     parser.add_argument('--spectral-range', type=float, nargs=2, metavar=('MIN', 'MAX'))
     parser.add_argument('--detail-time', type=float, nargs=2, default=[-2., 2.], metavar=('MIN', 'MAX'))
     parser.add_argument('--color-limit', type=float, help='Symmetric display limit in delta OD; does not clip saved data')
-    parser.add_argument('--output', type=Path, default=ROOT / 'test_outputs' / 'soliton_preprocessed.png')
+    parser.add_argument('--output', type=Path, default=output_directory() / 'soliton_preprocessed.png')
     parser.add_argument('--no-show', action='store_true', help='Save the graph without opening a plot window')
     args = parser.parse_args()
     if not np.all(np.isfinite(args.calibration + args.chirp + [args.background])):

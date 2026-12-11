@@ -1,6 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 
 project_root = Path(SPECPATH).resolve()
@@ -9,12 +10,14 @@ analysis = Analysis(
     [str(project_root / "lab_interface.py")],
     pathex=[str(project_root)],
     binaries=[],
-    datas=[],
-    hiddenimports=[],
+    datas=[(str(project_root / "imports" / "plotly_web" / filename), "imports/plotly_web")
+           for filename in ("figure.html", "figure.js")]
+          + collect_data_files("plotly", includes=["package_data/plotly.min.js"]),
+    hiddenimports=collect_submodules("tkwry"),
     hookspath=[],
-    hooksconfig={"matplotlib": {"backends": "TkAgg"}},
+    hooksconfig={"matplotlib": {"backends": "Agg"}},
     runtime_hooks=[],
-    excludes=["matlab", "seaborn"],
+    excludes=["matlab", "seaborn", "IPython", "notebook", "pytest", "PyQt5", "PyQt6", "PySide2", "PySide6"],
     noarchive=False,
     optimize=0,
 )
@@ -32,7 +35,7 @@ executable = EXE(
     strip=False,
     upx=False,
     console=False,
-    disable_windowed_traceback=False,
+    disable_windowed_traceback=True,
     argv_emulation=False,
     target_arch="arm64",
     codesign_identity=None,
@@ -57,5 +60,6 @@ application = BUNDLE(
     info_plist={
         "NSPrincipalClass": "NSApplication",
         "NSHighResolutionCapable": True,
+        "LSMinimumSystemVersion": "14.0",
     },
 )

@@ -26,7 +26,9 @@ jobs:
           python-version: "3.13"
           architecture: arm64
           cache: pip
-          cache-dependency-path: LabInterfaceApp/requirements-build.txt
+          cache-dependency-path: |
+            LabInterfaceApp/requirements.txt
+            LabInterfaceApp/requirements-build.txt
 
       - name: Verify runner architecture
         run: |
@@ -44,12 +46,15 @@ jobs:
           python -B -c "import lab_interface; from imports.TAExperiment import TAExperiment; from imports.SolitonTAExperimentSelfContained import SolitonTAExperimentSelfContained; print('Application imports passed')"
 
       - name: Exercise application callbacks on macOS
-        timeout-minutes: 2
+        timeout-minutes: 3
         env:
           LABINTERFACE_LOG_DIR: ${{ runner.temp }}/labinterface-diagnostics/source-logs
         run: |
           python -B lab_interface.py --smoke-test --smoke-output "$RUNNER_TEMP/labinterface-diagnostics/source-smoke.json"
           python -m json.tool "$RUNNER_TEMP/labinterface-diagnostics/source-smoke.json"
+
+      - name: Check processing and export regressions
+        run: python -B -m unittest discover -s ../tests -v
 
       - name: Build and validate the application
         env:

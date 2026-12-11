@@ -10,7 +10,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 import numpy as np
 from matplotlib.figure import Figure
-from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk
+from .PlotlyCanvas import PlotlyNavigationToolbar as NavigationToolbar2Tk
 from .RuntimeSupport import FigureCanvasTkAgg
 
 from .TAExperiment import TAExperiment
@@ -474,6 +474,7 @@ class SolventReferenceMixin:
         self.solvent_ax = ax = self.solvent_fig.add_subplot(111)
         mesh = ax.pcolormesh(x, ref.times[tvalid], np.clip(z, *view["color"]), shading="auto",
                              cmap="RdBu_r", norm=self._ta_map_color_norm(*view["color"]))
+        ax._lab_heatmap_data = (x, ref.times[tvalid], z)
         if ref.coefficients.size:
             curve = np.zeros(x.size) if ref.dispersion_applied else np.polyval(ref.coefficients, ref.pixels[xvalid][order])
             ax.plot(x, curve, color="limegreen", lw=2, label="Saved time-zero fit")

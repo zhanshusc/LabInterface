@@ -38,6 +38,21 @@ if [[ "$binary_archs" != "arm64" ]]; then
     exit 1
 fi
 
+# Check native and local web assets before trying to start the bundle.
+export LABINTERFACE_APP_BUNDLE="$app_bundle"
+python - <<'PY'
+import os
+from pathlib import Path
+
+bundle = Path(os.environ["LABINTERFACE_APP_BUNDLE"])
+for asset in ("imports/plotly_web/figure.html", "imports/plotly_web/figure.js",
+              "plotly/package_data/plotly.min.js"):
+    if not any(bundle.glob("Contents/**/" + asset)):
+        raise SystemExit("Missing bundled graph asset: " + asset)
+if not any(bundle.glob("Contents/**/tkwry/_core*.so")):
+    raise SystemExit("Missing tkwry native extension.")
+PY
+
 # Run the frozen executable, not just an import of the Python sources. This
 # exercises bundled Tk/Matplotlib/native dependencies and real button callbacks.
 export LABINTERFACE_SMOKE_BINARY="$app_binary"
@@ -54,7 +69,7 @@ report = folder / "report.json"
 env = dict(os.environ, LABINTERFACE_LOG_DIR=str(folder / "logs"))
 result = subprocess.run(
     [os.environ["LABINTERFACE_SMOKE_BINARY"], "--smoke-test", "--smoke-output", str(report)],
-    env=env, capture_output=True, text=True, timeout=90,
+    cwd=folder, env=env, capture_output=True, text=True, timeout=120,
 )
 if result.stdout:
     print(result.stdout)
@@ -66,7 +81,11 @@ if result.returncode or not report.is_file():
     raise SystemExit("The frozen macOS application failed its runtime smoke test.")
 data = json.loads(report.read_text())
 print(json.dumps(data, indent=2))
-if not data["success"] or not data["frozen"] or data["backend"].lower() != "tkagg":
+required = ("success", "frozen", "plotly_png", "plotly_stacked_png", "tkwry_core_available",
+            "plotly_javascript_available", "plotly_assets_cleaned", "sdt_reader_available")
+if (not all(data.get(key) for key in required)
+        or data.get("backend", "").lower() != "agg"
+        or data.get("renderer") != "Plotly"):
     raise SystemExit("The frozen application did not complete the expected checks.")
 PY
 
