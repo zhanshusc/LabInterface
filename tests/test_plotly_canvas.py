@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import tempfile
 import unittest
 import sys
@@ -15,7 +15,8 @@ from scipy.io import loadmat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from imports.DataExport import save_ta_data
-from imports.PlotlyCanvas import PlotlyFigureCanvas, _bundled_macos_tk_binary, figure_spec
+from imports.PlotlyCanvas import (PlotlyFigureCanvas, _bundled_macos_tk_binary,
+                                  _loaded_macos_tk_binary, figure_spec)
 from imports.TAExperiment import TAExperiment
 from LabInterfaceApp.lab_interface import PsTAAnalysisApp
 
@@ -72,6 +73,15 @@ class PlotlyCanvasTests(unittest.TestCase):
             binary = framework / "Tk"
             binary.write_bytes(b"test binary")
             self.assertEqual(_bundled_macos_tk_binary(directory), str(binary))
+
+    def test_loaded_macos_tk_framework_lookup(self):
+        images = [b"/System/Library/Frameworks/Tcl.framework/Versions/8.5/Tcl",
+                  b"/System/Library/Frameworks/Tk.framework/Versions/8.5/Tk"]
+        image_count = Mock(return_value=len(images))
+        image_name = Mock(side_effect=lambda index: images[index])
+        process = SimpleNamespace(_dyld_image_count=image_count, _dyld_get_image_name=image_name)
+        with patch("imports.PlotlyCanvas.ctypes.CDLL", return_value=process):
+            self.assertEqual(_loaded_macos_tk_binary(), images[1].decode())
 
     def test_plotly_click_preserves_raw_coordinates_when_canvas_hit_test_disagrees(self):
         figure = Figure()

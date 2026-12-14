@@ -1,10 +1,11 @@
 """Plotly rendering for every existing Tk graph, retaining the plotting models."""
 from contextlib import nullcontext
 import base64
+import ctypes
 import hashlib
 import json
 import logging
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import sys
 import tempfile
@@ -35,6 +36,25 @@ def _bundled_macos_tk_binary(bundle_root):
     raise RuntimeError(f"Bundled macOS Tk library not found under {root}")
 
 
+def _loaded_macos_tk_binary():
+    """Return the Tk image already loaded by tkinter, including dyld cache images."""
+    process = ctypes.CDLL(None)
+    image_count = process._dyld_image_count
+    image_count.restype = ctypes.c_uint32
+    image_name = process._dyld_get_image_name
+    image_name.argtypes = (ctypes.c_uint32,)
+    image_name.restype = ctypes.c_char_p
+    for index in range(image_count()):
+        raw_name = image_name(index)
+        if not raw_name:
+            continue
+        name = raw_name.decode("utf-8", errors="surrogateescape")
+        path = PurePosixPath(name)
+        if "Tk.framework" in path.parts or (path.name.lower().startswith("libtk") and path.suffix == ".dylib"):
+            return name
+    raise RuntimeError("Tk is not among the loaded macOS images")
+
+
 def _prepare_frozen_macos_tk():
     if sys.platform != "darwin" or not getattr(sys, "frozen", False):
         return
@@ -47,11 +67,14 @@ def _prepare_frozen_macos_tk():
         try:
             return original(tcl_library)
         except RuntimeError:
-            # PyInstaller rewrites Tcl's library path to _tcl_data, but keeps
-            # the matching Tk binary in the app's Frameworks directory.
+            # PyInstaller rewrites Tcl's library path to _tcl_data. The Tk
+            # image may be bundled or supplied by the macOS shared cache.
             if Path(tcl_library).name != "_tcl_data":
                 raise
-            return _bundled_macos_tk_binary(sys._MEIPASS)
+            try:
+                return _bundled_macos_tk_binary(sys._MEIPASS)
+            except RuntimeError:
+                return _loaded_macos_tk_binary()
 
     _parent._mac_libtk_path = locate
     _parent._labinterface_frozen_tk_lookup = True
