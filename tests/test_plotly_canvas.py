@@ -15,7 +15,7 @@ from scipy.io import loadmat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from imports.DataExport import save_ta_data
-from imports.PlotlyCanvas import PlotlyFigureCanvas, figure_spec
+from imports.PlotlyCanvas import PlotlyFigureCanvas, _bundled_macos_tk_binary, figure_spec
 from imports.TAExperiment import TAExperiment
 from LabInterfaceApp.lab_interface import PsTAAnalysisApp
 
@@ -64,6 +64,14 @@ class PlotlyCanvasTests(unittest.TestCase):
         positions = np.array([stop[0] for stop in heatmap["colorscale"]])
         self.assertTrue(np.all(np.diff(positions) >= 0))
         self.assertAlmostEqual(positions[128], .25)  # Zero stays neutral for asymmetric limits.
+
+    def test_bundled_macos_tk_framework_lookup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            framework = Path(directory) / "Tk.framework" / "Versions" / "8.6"
+            framework.mkdir(parents=True)
+            binary = framework / "Tk"
+            binary.write_bytes(b"test binary")
+            self.assertEqual(_bundled_macos_tk_binary(directory), str(binary))
 
     def test_plotly_click_preserves_raw_coordinates_when_canvas_hit_test_disagrees(self):
         figure = Figure()

@@ -6,6 +6,7 @@ import json
 import logging
 from pathlib import Path
 import shutil
+import sys
 import tempfile
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -18,6 +19,43 @@ from matplotlib.backend_bases import MouseEvent
 from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.collections import QuadMesh, PathCollection
 from matplotlib.colors import to_hex
+
+def _bundled_macos_tk_binary(bundle_root):
+    """Find the Tk binary collected into a frozen macOS app bundle."""
+    root = Path(bundle_root)
+    frameworks = [root / "Tk.framework", *sorted(root.rglob("Tk.framework"))]
+    for framework in frameworks:
+        candidates = [framework / "Tk", *sorted((framework / "Versions").glob("*/Tk"))]
+        for candidate in candidates:
+            if candidate.is_file():
+                return str(candidate)
+    for candidate in sorted(root.rglob("libtk*.dylib")):
+        if candidate.is_file():
+            return str(candidate)
+    raise RuntimeError(f"Bundled macOS Tk library not found under {root}")
+
+
+def _prepare_frozen_macos_tk():
+    if sys.platform != "darwin" or not getattr(sys, "frozen", False):
+        return
+    from tkwry import _parent
+    if getattr(_parent, "_labinterface_frozen_tk_lookup", False):
+        return
+    original = _parent._mac_libtk_path
+
+    def locate(tcl_library):
+        try:
+            return original(tcl_library)
+        except RuntimeError:
+            # PyInstaller rewrites Tcl's library path to _tcl_data, but keeps
+            # the matching Tk binary in the app's Frameworks directory.
+            if Path(tcl_library).name != "_tcl_data":
+                raise
+            return _bundled_macos_tk_binary(sys._MEIPASS)
+
+    _parent._mac_libtk_path = locate
+    _parent._labinterface_frozen_tk_lookup = True
+
 
 _runtimes = weakref.WeakKeyDictionary()
 PALETTE = ["#0033cc", "#d00000", "#001866", "#780000", "#0066ff", "#ff1a00"]
@@ -245,6 +283,7 @@ class PlotlyFigureCanvas(FigureCanvasAgg):
             return
         if self._web is None:
             try:
+                _prepare_frozen_macos_tk()
                 from tkwry import WebView
                 self._runtime = _runtime(self._widget._root())
                 self._assets = self._runtime.assets
