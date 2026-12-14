@@ -1,11 +1,10 @@
 """Plotly rendering for every existing Tk graph, retaining the plotting models."""
 from contextlib import nullcontext
 import base64
-import ctypes
 import hashlib
 import json
 import logging
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 import shutil
 import sys
 import tempfile
@@ -24,6 +23,9 @@ from matplotlib.colors import to_hex
 def _bundled_macos_tk_binary(bundle_root):
     """Find the Tk binary collected into a frozen macOS app bundle."""
     root = Path(bundle_root)
+    for candidate in (root / "Tk", root / "libtk.dylib"):
+        if candidate.is_file():
+            return str(candidate)
     frameworks = [root / "Tk.framework", *sorted(root.rglob("Tk.framework"))]
     for framework in frameworks:
         candidates = [framework / "Tk", *sorted((framework / "Versions").glob("*/Tk"))]
@@ -34,25 +36,6 @@ def _bundled_macos_tk_binary(bundle_root):
         if candidate.is_file():
             return str(candidate)
     raise RuntimeError(f"Bundled macOS Tk library not found under {root}")
-
-
-def _loaded_macos_tk_binary():
-    """Return the Tk image already loaded by tkinter, including dyld cache images."""
-    process = ctypes.CDLL(None)
-    image_count = process._dyld_image_count
-    image_count.restype = ctypes.c_uint32
-    image_name = process._dyld_get_image_name
-    image_name.argtypes = (ctypes.c_uint32,)
-    image_name.restype = ctypes.c_char_p
-    for index in range(image_count()):
-        raw_name = image_name(index)
-        if not raw_name:
-            continue
-        name = raw_name.decode("utf-8", errors="surrogateescape")
-        path = PurePosixPath(name)
-        if "Tk.framework" in path.parts or (path.name.lower().startswith("libtk") and path.suffix == ".dylib"):
-            return name
-    raise RuntimeError("Tk is not among the loaded macOS images")
 
 
 def _prepare_frozen_macos_tk():
@@ -67,14 +50,11 @@ def _prepare_frozen_macos_tk():
         try:
             return original(tcl_library)
         except RuntimeError:
-            # PyInstaller rewrites Tcl's library path to _tcl_data. The Tk
-            # image may be bundled or supplied by the macOS shared cache.
+            # PyInstaller rewrites Tcl's library path to _tcl_data while
+            # placing the Tk binary in the application's Frameworks directory.
             if Path(tcl_library).name != "_tcl_data":
                 raise
-            try:
-                return _bundled_macos_tk_binary(sys._MEIPASS)
-            except RuntimeError:
-                return _loaded_macos_tk_binary()
+            return _bundled_macos_tk_binary(sys._MEIPASS)
 
     _parent._mac_libtk_path = locate
     _parent._labinterface_frozen_tk_lookup = True

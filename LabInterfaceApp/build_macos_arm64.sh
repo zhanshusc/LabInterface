@@ -45,6 +45,12 @@ import os
 from pathlib import Path
 
 bundle = Path(os.environ["LABINTERFACE_APP_BUNDLE"])
+frameworks = bundle / "Contents" / "Frameworks"
+for name in ("Tcl", "Tk"):
+    matches = [path for path in frameworks.rglob(name) if path.is_file()]
+    if not matches:
+        raise SystemExit(f"Missing bundled {name} framework binary under {frameworks}.")
+    print(f"Bundled {name}: {matches[0]}")
 for asset in ("imports/plotly_web/figure.html", "imports/plotly_web/figure.js",
               "plotly/package_data/plotly.min.js"):
     if not any(bundle.glob("Contents/**/" + asset)):
