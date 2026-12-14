@@ -14,7 +14,7 @@ import research_paths
 class ResearchPathTests(unittest.TestCase):
     def test_local_configuration_and_explicit_overrides(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+            root = Path(directory).resolve()
             repo, research = root / "repo", root / "research"
             repo.mkdir()
             (repo / ".labinterface-local.json").write_text(
