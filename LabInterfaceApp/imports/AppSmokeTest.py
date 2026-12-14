@@ -204,7 +204,7 @@ def run_smoke_test(app_class, output_path):
                     return failed(callback_errors[-1])
                 if canvas.last_error:
                     return failed(canvas.last_error)
-                if canvas.ready and canvas.rendered_traces:
+                if canvas.ready and canvas.rendered_traces and canvas._idle_draw_id is None:
                     return continuation()
                 if time.monotonic() > deadline:
                     return failed("Embedded Plotly did not render before timeout")
@@ -277,7 +277,7 @@ def run_smoke_test(app_class, output_path):
                     plot.emit('plotly_click', {points:[{data:trace,
                         customdata:[trace.meta.raw_x[ix], trace.meta.raw_y[iy]]}]});
                 })()""", on_error=failed)
-                wait_for_points(1, remove)
+                wait_for_points(1, remove, "selection")
             def remove():
                 def dispatch():
                     canvas._web.eval_js("""(() => {
@@ -289,15 +289,18 @@ def run_smoke_test(app_class, output_path):
                             clientX:box.left+xa._offset+xa.d2p(trace.x[ix]),
                             clientY:box.top+ya._offset+ya.d2p(trace.y[iy])}));
                     })()""", on_error=failed)
-                    wait_for_points(0, lambda: correction_finished(dialog))
+                    wait_for_points(0, lambda: correction_finished(dialog), "removal")
                 wait_for_canvas(canvas, dispatch)
-            def wait_for_points(count, continuation):
-                deadline = time.monotonic() + 5
+            def wait_for_points(count, continuation, stage):
+                deadline = time.monotonic() + 15
                 def poll():
-                    if len(canvas.figure.axes[0].lines[0].get_xdata()) == count:
+                    observed = len(canvas.figure.axes[0].lines[0].get_xdata())
+                    if observed == count:
                         return continuation()
                     if time.monotonic() > deadline:
-                        return failed("Chirp point selection/removal did not cross the browser bridge")
+                        return failed(f"Chirp {stage} did not cross the browser bridge: "
+                                      f"expected {count} point(s), observed {observed}; "
+                                      f"canvas revision {canvas._revision}, rendered {canvas.rendered_revision}")
                     app.after(50, poll)
                 app.after(50, poll)
             wait_for_canvas(canvas, pick)

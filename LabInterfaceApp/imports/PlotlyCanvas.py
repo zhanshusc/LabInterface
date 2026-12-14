@@ -356,7 +356,11 @@ class PlotlyFigureCanvas(FigureCanvasAgg):
                     x, y = ax.transData.transform((xvalue, yvalue))
                     button = int(message.get("button", 1))
                     if button in (1, 3):
-                        self.callbacks.process("button_press_event", MouseEvent("button_press_event", self, x, y, button=button))
+                        event = MouseEvent("button_press_event", self, x, y, button=button)
+                        # Plotly already identified the data point. Agg's hit test can
+                        # disagree with WebView coordinates on high-DPI displays.
+                        event.inaxes, event.xdata, event.ydata = ax, xvalue, yvalue
+                        self.callbacks.process("button_press_event", event)
             elif action == "view" and message.get("revision") == self._revision:
                 for item in message["axes"]:
                     ax = self._axes()[int(item["axis"])]

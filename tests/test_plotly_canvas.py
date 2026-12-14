@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 import tempfile
 import unittest
 import sys
@@ -14,7 +15,7 @@ from scipy.io import loadmat
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from imports.DataExport import save_ta_data
-from imports.PlotlyCanvas import figure_spec
+from imports.PlotlyCanvas import PlotlyFigureCanvas, figure_spec
 from imports.TAExperiment import TAExperiment
 from LabInterfaceApp.lab_interface import PsTAAnalysisApp
 
@@ -63,6 +64,26 @@ class PlotlyCanvasTests(unittest.TestCase):
         positions = np.array([stop[0] for stop in heatmap["colorscale"]])
         self.assertTrue(np.all(np.diff(positions) >= 0))
         self.assertAlmostEqual(positions[128], .25)  # Zero stays neutral for asymmetric limits.
+
+    def test_plotly_click_preserves_raw_coordinates_when_canvas_hit_test_disagrees(self):
+        figure = Figure()
+        ax = figure.add_subplot()
+        canvas = PlotlyFigureCanvas.__new__(PlotlyFigureCanvas)
+        FigureCanvasAgg.__init__(canvas, figure)
+        canvas._closed = False
+        canvas._revision = 1
+        canvas.last_error = None
+        received = []
+        canvas.mpl_connect("button_press_event", received.append)
+        # Simulate a display-scale mismatch between WebView and Agg geometry.
+        with patch.object(ax.transData, "transform", return_value=(1e6, 1e6)):
+            canvas._message(json.dumps(dict(action="click", revision=1, axis=0,
+                                            x=.5, y=.25, button=3)))
+        self.assertIsNone(canvas.last_error)
+        self.assertEqual(len(received), 1)
+        self.assertIs(received[0].inaxes, ax)
+        self.assertEqual((received[0].xdata, received[0].ydata, received[0].button),
+                         (.5, .25, 3))
 
     def test_symlog_hover_values_masks_and_shared_time_axes(self):
         figure = Figure()

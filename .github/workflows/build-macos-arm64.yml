@@ -50,8 +50,18 @@ jobs:
         env:
           LABINTERFACE_LOG_DIR: ${{ runner.temp }}/labinterface-diagnostics/source-logs
         run: |
-          python -B lab_interface.py --smoke-test --smoke-output "$RUNNER_TEMP/labinterface-diagnostics/source-smoke.json"
-          python -m json.tool "$RUNNER_TEMP/labinterface-diagnostics/source-smoke.json"
+          report="$RUNNER_TEMP/labinterface-diagnostics/source-smoke.json"
+          if ! python -B lab_interface.py --smoke-test --smoke-output "$report"; then
+            if test -f "$report"; then python -m json.tool "$report"; fi
+            for log in "$LABINTERFACE_LOG_DIR"/*.log; do
+              if test -f "$log"; then
+                echo "--- $log ---"
+                cat "$log"
+              fi
+            done
+            exit 1
+          fi
+          python -m json.tool "$report"
 
       - name: Check processing and export regressions
         run: python -B -m unittest discover -s ../tests -v
